@@ -1,12 +1,14 @@
-name: sycu-agency
+name: ${SYCU_STACK_NAME:-sycu-agency}
 
 # Independent stack: own project name, network, volumes, database and user.
 # It shares nothing with sycumain / sycumain-v2, including Docker objects.
+# SYCU_STACK_NAME and the port variables let a test stack run beside the
+# operational stack with separate containers and volumes.
 
 services:
   db:
     image: postgres:16.9-alpine
-    container_name: sycu-agency-db
+    container_name: ${SYCU_STACK_NAME:-sycu-agency}-db
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-sycu_agency}
@@ -15,10 +17,10 @@ services:
       POSTGRES_INITDB_ARGS: "--data-checksums"
       TZ: UTC
     volumes:
-      - sycu-agency-pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql/data
     # Loopback only. The container network is the normal access path.
     ports:
-      - "127.0.0.1:5440:5432"
+      - "127.0.0.1:${SYCU_DB_PORT:-5440}:5432"
     networks:
       - internal
     healthcheck:
@@ -40,7 +42,7 @@ services:
       context: .
       dockerfile: Dockerfile.api
     image: sycu-agency-api:local
-    container_name: sycu-agency-migrate
+    container_name: ${SYCU_STACK_NAME:-sycu-agency}-migrate
     profiles: ["tools"]
     restart: "no"
     environment:
@@ -53,12 +55,41 @@ services:
       - internal
     command: ["node", "scripts/migrate.js"]
 
+  # Clean first-use preparation: apply migrations, seed approved reference data
+  # and create the first administrator. It refuses a database that already has
+  # business records. Run with:
+  #   docker compose --profile tools run --rm init
+  init:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: sycu-agency-api:local
+    container_name: ${SYCU_STACK_NAME:-sycu-agency}-init
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      SYCU_DB_DRIVER: postgres
+      DATABASE_URL: postgres://${POSTGRES_USER:-sycu_agency}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-sycu_agency}
+      SYCU_DEMO: "0"
+      SYCU_PUBLIC_URL: ${SYCU_PUBLIC_URL:-}
+      SYCU_INIT_ADMIN_EMAIL: ${SYCU_INIT_ADMIN_EMAIL:-}
+      SYCU_INIT_ADMIN_PASSWORD: ${SYCU_INIT_ADMIN_PASSWORD:-}
+      SYCU_INSTITUTION_EMAIL: ${SYCU_INSTITUTION_EMAIL:-}
+      SYCU_INSTITUTION_PHONE: ${SYCU_INSTITUTION_PHONE:-}
+      TZ: UTC
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+    command: ["sh", "-c", "node scripts/migrate.js && node scripts/init-instance.js"]
+
   api:
     build:
       context: .
       dockerfile: Dockerfile.api
     image: sycu-agency-api:local
-    container_name: sycu-agency-api
+    container_name: ${SYCU_STACK_NAME:-sycu-agency}-api
     restart: unless-stopped
     environment:
       NODE_ENV: production
@@ -72,18 +103,20 @@ services:
       SYCU_STORAGE_KEY_FILE: /run/secrets/storage_key
       SYCU_TRUST_PROXY: "1"
       SYCU_SECURE: ${SYCU_SECURE:-0}
-      SYCU_DEMO: ${SYCU_DEMO:-1}
-      # Presentation login hints, read from var/dev-accounts.json. Off by default;
-      # a production deployment removes this variable and the read-only mount.
+      SYCU_DEMO: ${SYCU_DEMO:-0}
+      # Presentation login hints are opt-in. Production keeps this off.
       SYCU_LOGIN_HINTS: ${SYCU_LOGIN_HINTS:-0}
+      SYCU_PUBLIC_URL: ${SYCU_PUBLIC_URL:-}
       SYCU_ADMIN_EMAIL: ${SYCU_ADMIN_EMAIL:-}
       SYCU_ADMIN_PASSWORD: ${SYCU_ADMIN_PASSWORD:-}
       SYCU_DB_POOL: ${SYCU_DB_POOL:-20}
+      SYCU_MAX_BODY: ${SYCU_MAX_BODY:-}
+      SYCU_MAX_UPLOAD_BODY: ${SYCU_MAX_UPLOAD_BODY:-}
+      SYCU_EMAIL_PROVIDER: ${SYCU_EMAIL_PROVIDER:-log}
       CLAMAV_HOST: ${CLAMAV_HOST:-}
       TZ: UTC
     volumes:
-      - sycu-agency-documents:/app/var/documents
-      - ./var/dev-accounts.json:/app/var/dev-accounts.json:ro
+      - documents:/app/var/documents
     secrets:
       - storage_key
     networks:
@@ -104,7 +137,7 @@ services:
       context: .
       dockerfile: Dockerfile.api
     image: sycu-agency-api:local
-    container_name: sycu-agency-worker
+    container_name: ${SYCU_STACK_NAME:-sycu-agency}-worker
     restart: unless-stopped
     environment:
       NODE_ENV: production
@@ -117,10 +150,14 @@ services:
       SYCU_STORAGE_KEY_FILE: /run/secrets/storage_key
       SYCU_EMAIL_PROVIDER: ${SYCU_EMAIL_PROVIDER:-log}
       SYCU_EMAIL_WEBHOOK: ${SYCU_EMAIL_WEBHOOK:-}
+      SYCU_EMAIL_FROM: ${SYCU_EMAIL_FROM:-Shenyang City University Admissions <international@sycu.edu.cn>}
+      SMTP_URL: ${SMTP_URL:-}
+      SYCU_MAINTENANCE_INTERVAL_MS: ${SYCU_MAINTENANCE_INTERVAL_MS:-3600000}
+      SYCU_OUTBOX_STALE_MS: ${SYCU_OUTBOX_STALE_MS:-600000}
       SYCU_DB_POOL: "5"
       TZ: UTC
     volumes:
-      - sycu-agency-documents:/app/var/documents
+      - documents:/app/var/documents
     secrets:
       - storage_key
     networks:
@@ -140,10 +177,10 @@ services:
       context: .
       dockerfile: Dockerfile.web
     image: sycu-agency-web:local
-    container_name: sycu-agency-web
+    container_name: ${SYCU_STACK_NAME:-sycu-agency}-web
     restart: unless-stopped
     ports:
-      - "127.0.0.1:5283:8080"
+      - "127.0.0.1:${SYCU_WEB_PORT:-5283}:8080"
     networks:
       - internal
     depends_on:
@@ -158,13 +195,13 @@ services:
 
 networks:
   internal:
-    name: sycu-agency-internal
+    name: ${SYCU_STACK_NAME:-sycu-agency}-internal
 
 volumes:
-  sycu-agency-pgdata:
-    name: sycu-agency-pgdata
-  sycu-agency-documents:
-    name: sycu-agency-documents
+  pgdata:
+    name: ${SYCU_STACK_NAME:-sycu-agency}-pgdata
+  documents:
+    name: ${SYCU_STACK_NAME:-sycu-agency}-documents
 
 secrets:
   storage_key:

@@ -5,6 +5,7 @@ secrets
 .env
 .env.*
 !.env.example
+!.env.production.example
 .DS_Store
 
 # local backup dumps (database + documents + storage key)

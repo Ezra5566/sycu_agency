@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - release/production-candidate
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Dependencies, backend tests, frontend build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Backend tests
+        run: npm test
+      - name: Frontend build
+        run: npm run build
+
+  postgres:
+    name: PostgreSQL integration and admissions E2E
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.9-alpine
+        env:
+          POSTGRES_DB: sycu_agency_test
+          POSTGRES_USER: sycu_agency
+          POSTGRES_PASSWORD: test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sycu_agency -d sycu_agency_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://sycu_agency:test-password@127.0.0.1:5432/sycu_agency_test
+      SYCU_DB_DRIVER: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Apply migrations
+        run: node scripts/migrate.js
+      - name: Seed isolated test instance
+        run: node scripts/seed-test-instance.js
+      - name: Start API against the test database
+        run: |
+          mkdir -p var
+          PORT=5290 HOST=127.0.0.1 SYCU_ROLE=api SYCU_VAR_DIR="$PWD/var" \
+            SYCU_DEMO=0 SYCU_LOGIN_HINTS=0 SYCU_EMAIL_PROVIDER=log \
+            nohup node server/index.js > var/api-test.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5290/api/health; then exit 0; fi
+            sleep 1
+          done
+          echo "API did not start"; cat var/api-test.log; exit 1
+      - name: PostgreSQL integration tests
+        env:
+          SYCU_API: http://127.0.0.1:5290
+          SYCU_DEV_ACCOUNTS_FILE: var/test-accounts.json
+        run: node --test server/tests/postgres.test.js
+      - name: Admissions end-to-end tests
+        env:
+          SYCU_API: http://127.0.0.1:5290
+          SYCU_DEV_ACCOUNTS_FILE: var/test-accounts.json
+          DATABASE_URL: postgres://sycu_agency:test-password@127.0.0.1:5432/sycu_agency_test
+        run: node scripts/e2e-admissions.js
+      - name: Show API log on failure
+        if: failure()
+        run: cat var/api-test.log || true
+
+  compose:
+    name: Compose build, clean init, backup and restore
+    runs-on: ubuntu-latest
+    env:
+      SYCU_STACK_NAME: sycu-agency-ci
+      POSTGRES_DB: sycu_agency_test
+      POSTGRES_USER: sycu_agency
+      POSTGRES_PASSWORD: ci-test-password
+      SYCU_DB_PORT: "55432"
+      SYCU_WEB_PORT: "55283"
+      SYCU_INIT_ADMIN_EMAIL: admin.ci@example.test
+      SYCU_INIT_ADMIN_PASSWORD: Ci-Release-Test-2026!
+      SYCU_DEMO: "0"
+      SYCU_EMAIL_PROVIDER: log
+      SYCU_VAR_DIR: ${{ github.workspace }}/var
+      SYCU_STORAGE_ROOT: ${{ github.workspace }}/var/documents
+      SYCU_STORAGE_KEY_FILE: ${{ github.workspace }}/secrets/storage.key
+      DATABASE_URL: postgres://sycu_agency:ci-test-password@127.0.0.1:55432/sycu_agency_test
+      SYCU_DB_DRIVER: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Prepare test secrets and host document directory
+        run: |
+          install -d -m 700 secrets
+          node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))" > secrets/storage.key
+          chmod 600 secrets/storage.key
+          install -d -m 750 "$SYCU_STORAGE_ROOT"
+      - name: Docker Compose build
+        run: docker compose build
+      - name: Start isolated PostgreSQL service
+        run: docker compose up -d --wait db
+      - name: Clean database initialization
+        run: |
+          docker compose --profile tools run --rm -T init > init-first.log
+          node --input-type=commonjs - <<'NODE'
+          const fs = require('node:fs')
+          function readResult(file) {
+            const text = fs.readFileSync(file, 'utf8')
+            const start = text.lastIndexOf('{\n  "ok": true')
+            if (start < 0) throw new Error(`init JSON not found in ${file}:\n${text}`)
+            return JSON.parse(text.slice(start))
+          }
+          const first = readResult('init-first.log')
+          const expected = { users: 1, admins: 1, majors: 5, intakes: 1, documentRequirements: 15, agencies: 0, applications: 0, students: 0, documents: 0, paymentRequests: 0, notices: 0 }
+          for (const [key, value] of Object.entries(expected)) {
+            if (first.counts[key] !== value) throw new Error(`${key}: ${first.counts[key]} != ${value}`)
+          }
+          if (!first.ok || first.business.agencies || first.business.applications || first.business.students) {
+            throw new Error('clean init must have zero business records')
+          }
+          if (first.admin?.email !== process.env.SYCU_INIT_ADMIN_EMAIL || first.admin?.generatedPassword !== null) {
+            throw new Error('initial admin result mismatch')
+          }
+          console.log('Clean init first run verified:', JSON.stringify(first.counts))
+          NODE
+          docker compose --profile tools run --rm -T init > init-second.log
+          node --input-type=commonjs - <<'NODE'
+          const fs = require('node:fs')
+          function readResult(file) {
+            const text = fs.readFileSync(file, 'utf8')
+            const start = text.lastIndexOf('{\n  "ok": true')
+            if (start < 0) throw new Error(`init JSON not found in ${file}:\n${text}`)
+            return JSON.parse(text.slice(start))
+          }
+          const first = readResult('init-first.log')
+          const second = readResult('init-second.log')
+          const created = second.created || {}
+          const brochure = created.brochure || {}
+          if (!second.ok) throw new Error('second init failed')
+          if (created.settings?.length || created.admin) throw new Error('second init created settings or admin')
+          if (brochure.majors?.length || brochure.settings?.length || brochure.requirements?.length || brochure.intake || brochure.quotas) {
+            throw new Error('second init created brochure data')
+          }
+          for (const [key, value] of Object.entries(first.counts)) {
+            if (second.counts[key] !== value) throw new Error(`${key}: changed on second init (${second.counts[key]} != ${value})`)
+          }
+          console.log('Clean init second run verified:', JSON.stringify(second.counts))
+          NODE
+      - name: Create synthetic test data and encrypted document
+        run: |
+          node scripts/seed-test-instance.js > seed-test.log
+          node --input-type=module - <<'NODE'
+          import { storeBuffer, readStored } from './server/documents.js'
+          const plain = Buffer.from('%PDF-1.4\nSynthetic CI backup fixture\n')
+          const key = storeBuffer(plain)
+          if (!readStored(key)?.equals(plain)) throw new Error('document encryption check failed')
+          console.log(`Synthetic encrypted document stored: ${key}`)
+          NODE
+      - name: Backup and restore verification
+        run: |
+          node scripts/backup.js "$GITHUB_WORKSPACE/var/ci-backup" --keep 1 > backup.log
+          cat backup.log
+          node scripts/restore-check.js "$GITHUB_WORKSPACE/var/ci-backup" > restore-check.json
+          cat restore-check.json
+          node --input-type=commonjs - <<'NODE'
+          const fs = require('node:fs')
+          const manifest = JSON.parse(fs.readFileSync('var/ci-backup/manifest.json', 'utf8'))
+          const text = fs.readFileSync('restore-check.json', 'utf8')
+          const start = text.lastIndexOf('{\n  "ok":')
+          if (start < 0) throw new Error(`restore result JSON not found:\n${text}`)
+          const result = JSON.parse(text.slice(start))
+          if (!result.ok || result.problems.length) throw new Error(`restore check failed: ${JSON.stringify(result.problems)}`)
+          if (result.documentsDecrypted < 1) throw new Error('restore check did not decrypt the encrypted fixture')
+          if (manifest.documentsSource?.type !== 'host-directory') throw new Error('backup did not archive the host document directory')
+          if (manifest.counts.users < 4 || manifest.counts.agencies < 1) throw new Error(`synthetic backup data missing: ${JSON.stringify(manifest.counts)}`)
+          for (const [key, value] of Object.entries(manifest.counts)) {
+            if (Number(result.restored[key]) !== Number(value)) throw new Error(`${key}: restored ${result.restored[key]} != manifest ${value}`)
+          }
+          console.log('Backup and restore verified:', JSON.stringify({ counts: manifest.counts, documentsDecrypted: result.documentsDecrypted }))
+          NODE
+      - name: Stop isolated Compose stack
+        if: always()
+        run: docker compose --profile tools down -v --remove-orphans || true

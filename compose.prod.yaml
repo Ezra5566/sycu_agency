@@ -1,0 +1,41 @@
+# Production overlay for the public HTTPS site.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.prod.yaml --env-file .env.production up -d
+#
+# Required values in .env.production: POSTGRES_PASSWORD, SYCU_DOMAIN,
+# SYCU_EMAIL_PROVIDER and its credentials (SMTP_URL or SYCU_EMAIL_WEBHOOK).
+# Ports 80 and 443 are bound on all interfaces; the database stays on loopback
+# only. TLS certificates are managed by Caddy automatic HTTPS.
+
+services:
+  api:
+    environment:
+      SYCU_DEMO: "0"
+      SYCU_LOGIN_HINTS: "0"
+      SYCU_SECURE: "1"
+      SYCU_PUBLIC_URL: https://${SYCU_DOMAIN:?set SYCU_DOMAIN}
+    ports: !override []
+
+  worker:
+    environment:
+      SYCU_EMAIL_PROVIDER: ${SYCU_EMAIL_PROVIDER:?set SYCU_EMAIL_PROVIDER to smtp or webhook}
+      SYCU_EMAIL_WEBHOOK: ${SYCU_EMAIL_WEBHOOK:-}
+      SYCU_EMAIL_FROM: ${SYCU_EMAIL_FROM:-Shenyang City University Admissions <international@sycu.edu.cn>}
+      SMTP_URL: ${SMTP_URL:-}
+
+  web:
+    ports: !override
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes: !override
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      SYCU_DOMAIN: ${SYCU_DOMAIN:?set SYCU_DOMAIN}
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -75,11 +75,35 @@ async function request(path, { method = 'GET', body, auth = true, raw = false } 
   return payload
 }
 
+/* Upload a file as the raw request body. Used for large documents such as the
+   100 MB video, where base64 JSON would be too large. */
+async function uploadRaw(path, file) {
+  const headers = { accept: 'application/json', 'content-type': 'application/octet-stream', 'x-sycu-csrf': 'agency' }
+  if (token) headers.authorization = `Bearer ${token}`
+  let response
+  try {
+    response = await fetch(`${BASE}${path}`, { method: 'POST', headers, credentials: 'same-origin', body: file })
+  } catch {
+    throw new ApiError(message('The server is not available. Try again.'), 'network_error')
+  }
+  const payload = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    if (response.status === 401) {
+      setToken(null)
+      window.dispatchEvent(new CustomEvent('sycu:unauthorized'))
+    }
+    throw new ApiError(message(payload?.error?.message, 'The upload could not be completed.'),
+      payload?.error?.code || 'request_failed', response.status)
+  }
+  return payload
+}
+
 export const api = {
   get: (path) => request(path),
   post: (path, body) => request(path, { method: 'POST', body }),
   patch: (path, body) => request(path, { method: 'PATCH', body }),
   put: (path, body) => request(path, { method: 'PUT', body }),
+  uploadRaw,
 }
 
 export async function download(path, filename) {

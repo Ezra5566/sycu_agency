@@ -225,3 +225,60 @@ test('enforces age eligibility, duplicate passports and upload validation', asyn
     expect: 422,
   })
 })
+
+test('binary document upload works and oversized JSON is refused cleanly', async () => {
+  await login('priya@northline.edu')
+  const draft = await createApplication({ passportNo: 'T7400001' })
+  const requirement = (await call(`/applications/${draft.id}`)).application.progress.find((item) => item.required)
+  const pdfBuffer = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n')
+  const query = new URLSearchParams({ requirement: requirement.code, filename: 'binary.pdf', mime: 'application/pdf' })
+  const rawResponse = await fetch(`${BASE}/applications/${draft.id}/documents/upload?${query.toString()}`, {
+    method: 'POST',
+    headers: { accept: 'application/json', 'x-sycu-csrf': 'agency', authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
+    body: pdfBuffer,
+  })
+  const rawPayload = await rawResponse.json().catch(() => ({}))
+  assert.equal(rawResponse.status, 200, JSON.stringify(rawPayload))
+  assert.equal(rawPayload.document?.version, 1)
+  const downloaded = await call(`/documents/${rawPayload.document.id}/file`, { raw: true, expect: 200 })
+  assert.equal(downloaded.body.length, pdfBuffer.length)
+
+  /* JSON uploads stay limited to 16 MiB and return a JSON 413, not a reset. */
+  const huge = JSON.stringify({ requirement: requirement.code, filename: 'huge.pdf', mime: 'application/pdf', dataBase64: 'A'.repeat(17 * 1024 * 1024) })
+  const oversized = await fetch(`${BASE}/applications/${draft.id}/documents`, {
+    method: 'POST',
+    headers: { accept: 'application/json', 'x-sycu-csrf': 'agency', authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: huge,
+  })
+  const errorBody = await oversized.json().catch(() => ({}))
+  assert.equal(oversized.status, 413)
+  assert.equal(errorBody.error?.code, 'payload_too_large')
+})
+
+test('declining after initial acceptance releases the reserved seat once', async () => {
+  await login('priya@northline.edu')
+  const quota = async () => (await call('/capacity')).quotas.find((row) => row.intakeId === intakeId && row.country === 'Kazakhstan')
+  const before = await quota()
+  const app = await createApplication({ passportNo: 'T7500001' })
+  await call(`/applications/${app.id}/submit`, { method: 'POST' })
+  await uploadRequirements(app.id)
+  await login('admissions@sycu.edu.cn')
+  await call(`/applications/${app.id}/transition`, { method: 'POST', body: { to: 'UNDER_REVIEW', note: 'Regression review' } })
+  await call(`/applications/${app.id}/transition`, { method: 'POST', body: { to: 'DOCUMENTS_UNDER_REVIEW', note: 'Documents received' } })
+  const detail = await call(`/applications/${app.id}`)
+  for (const doc of detail.application.documents.filter((row) => row.kind === 'AGENCY' && row.status !== 'ACCEPTED')) {
+    await call(`/documents/${doc.id}/review`, { method: 'PATCH', body: { decision: 'ACCEPT' } })
+  }
+  await call(`/applications/${app.id}/transition`, { method: 'POST', body: { to: 'DOCUMENTS_ACCEPTED', note: 'All documents accepted' } })
+  await call(`/applications/${app.id}/transition`, { method: 'POST', body: { to: 'INITIAL_ACCEPTED', note: 'Eligible' } })
+  const during = await quota()
+  assert.equal(during.reserved, before.reserved + 1, 'one seat is held after initial acceptance')
+
+  await call(`/applications/${app.id}/transition`, { method: 'POST', body: { to: 'DECLINED', note: 'Seat release regression test' } })
+  const afterDecline = await quota()
+  assert.equal(afterDecline.reserved, before.reserved, 'the held seat is released on decline')
+
+  await call(`/applications/${app.id}/transition`, { method: 'POST', body: { to: 'DECLINED', note: 'Repeat decline' }, expect: 409 })
+  const afterRepeat = await quota()
+  assert.equal(afterRepeat.reserved, before.reserved, 'a repeated decline does not release another seat')
+})

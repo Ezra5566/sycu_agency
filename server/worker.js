@@ -25,7 +25,7 @@ if (!(await waitForDatabase())) {
   process.exit(1)
 }
 
-startWorker({ log })
+startWorker({ log, keepAlive: true })
 
 const shutdown = async (signal) => {
   log('info', 'Worker shutting down', { signal })

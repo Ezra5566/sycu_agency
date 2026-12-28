@@ -16,7 +16,6 @@ import {
 } from './workflow.js'
 import { admissionRoutes, issueNotice, paymentsFor } from './admissions.js'
 import { saveUpload, readStored, storeBuffer, checksum } from './documents.js'
-import { renderPdf, noticeSections, noticeTitle } from './pdf.js'
 import { parseBulkFile, normaliseBulkRow, buildBulkTemplateCsv } from './bulk.js'
 
 /* --------------------------------- helpers -------------------------------- */
@@ -362,6 +361,14 @@ function authRoutes(route) {
           actorId: user.id, actorName: user.name, actorRole: user.role, agencyId: user.agency_id,
           action: 'Password reset requested', entityType: 'user', entityId: user.id, summary: 'Reset link generated',
         })
+        const institution = await setting('institution', {})
+        const base = String(process.env.SYCU_PUBLIC_URL || institution.publicUrl || '').replace(/\/+$/, '')
+        const link = base ? `${base}/?resetToken=${token}` : null
+        await queueEmail({
+          to: user.email,
+          subject: 'Reset your SYCU Agency Portal password',
+          body: `Dear ${user.name || 'user'},\n\nUse this link to choose a new password for the SYCU Agency Portal:\n${link || `Reset token: ${token}`}\n\nThe link works once and expires in 1 hour. If you did not request it, ignore this email.\n\nAdmissions Office\n${institution.admissionsEmail || 'international@sycu.edu.cn'}`,
+        })
         const payload = { ok: true, message: 'If the address exists, a reset link was sent.' }
         if (process.env.SYCU_DEMO !== '0') payload.resetToken = token
         return payload
@@ -663,11 +670,13 @@ function applicationRoutes(route) {
     if (user.role !== 'AGENCY') throw forbidden('Only an agency can create a student application.')
     const { agency } = { agency: await sql.get('SELECT * FROM agencies WHERE id = ?', [user.agency_id]) }
     if (agency.status !== 'ACTIVE') throw bad('This agency cannot submit applications. Check the contract status.', 'agency_inactive', 403)
+    if (agency.contract_end && agency.contract_end < today()) throw bad('This agency contract has expired.', 'contract_expired', 403)
     const major = await sql.get('SELECT * FROM majors WHERE id = ?', [body.majorId])
     const intake = await sql.get('SELECT * FROM intakes WHERE id = ?', [body.intakeId])
     if (!major) throw bad('Select a valid major.')
     if (!intake) throw bad('Select a valid intake.')
     if (intake.status !== 'OPEN') throw bad('The selected intake is closed.', 'intake_closed', 409)
+    if (intake.closes_on && today() > intake.closes_on) throw bad(`The application window closed on ${intake.closes_on}.`, 'intake_closed', 409)
     const application = await createStudentApplication({ user, agency, major, intake, student: body.student || {} })
     return { application }
   })
@@ -751,19 +760,17 @@ function applicationRoutes(route) {
     return { application: await applicationOut(await applicationRow(updated.id), { detail: true }) }
   })
 
-  route('POST', /^\/applications\/([\w-]+)\/documents$/, async ({ user, params, body }) => {
-    const row = await applicationFor(user, params[0])
+  const uploadDocument = async ({ user, row, requirementCode, filename, mime, buffer, supersedes, issuedOn }) => {
     if (!['AGENCY', 'STUDENT'].includes(user.role)) throw forbidden('Applicants upload student documents.')
     if (!AGENCY_DOCUMENT_STATUSES.includes(row.status)) {
       throw bad('Documents can be uploaded while the application is a draft, under review, or when more documents are requested.', 'invalid_transition', 409)
     }
-    const requirement = await sql.get('SELECT * FROM document_requirements WHERE code = ? AND active = 1', [body.requirement])
+    const requirement = await sql.get('SELECT * FROM document_requirements WHERE code = ? AND active = 1', [requirementCode])
     if (!requirement) throw bad('Select a valid document requirement.')
-    if (!body.dataBase64) throw bad('Choose a file to upload.')
-    const buffer = Buffer.from(String(body.dataBase64), 'base64')
+    if (!buffer || !buffer.length) throw bad('Choose a file to upload.', 'file_required')
     const upload = await saveUpload({
-      applicationId: row.id, requirementCode: requirement.code, filename: body.filename,
-      mime: body.mime, buffer, user, supersedes: body.supersedes || null, issuedOn: body.issuedOn || null,
+      applicationId: row.id, requirementCode: requirement.code, filename,
+      mime, buffer, user, supersedes: supersedes || null, issuedOn: issuedOn || null,
     })
     await sql.run(`INSERT INTO application_events (application_id, at, actor_id, actor_name, actor_role, action, from_status, to_status, note)
       VALUES (?, ?, ?, ?, ?, 'Document uploaded', ?, ?, ?)`, [row.id, now(), user.id, user.name, user.role, row.status, row.status,
@@ -781,6 +788,27 @@ function applicationRoutes(route) {
       document: { id: upload.document.id, status: upload.document.status, scan: upload.document.scan_status, version: upload.document.version },
       application: await applicationOut(await applicationRow(row.id), { detail: true }),
     }
+  }
+
+  route('POST', /^\/applications\/([\w-]+)\/documents$/, async ({ user, params, body }) => {
+    const row = await applicationFor(user, params[0])
+    if (!body.dataBase64) throw bad('Choose a file to upload.', 'file_required')
+    const buffer = Buffer.from(String(body.dataBase64), 'base64')
+    return uploadDocument({
+      user, row, requirementCode: body.requirement, filename: body.filename, mime: body.mime,
+      buffer, supersedes: body.supersedes || null, issuedOn: body.issuedOn || null,
+    })
+  })
+
+  /* Raw binary upload. The body is the file itself, so a 100 MB video is not
+     encoded as base64 JSON. Metadata travels in the query string. */
+  route('POST', /^\/applications\/([\w-]+)\/documents\/upload$/, async ({ user, params, query, req }) => {
+    const row = await applicationFor(user, params[0])
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
+    return uploadDocument({
+      user, row, requirementCode: query.requirement, filename: query.filename, mime: query.mime,
+      buffer, supersedes: query.supersedes || null, issuedOn: query.issuedOn || null,
+    })
   })
   route('PATCH', /^\/documents\/([\w-]+)\/review$/, async ({ user, params, body }) => {
     if (!['ADMIN', 'MANAGEMENT'].includes(user.role)) throw forbidden()
@@ -1046,6 +1074,7 @@ function studentRoutes(route) {
     if (!major) throw bad('Select a valid major.')
     if (!intake) throw bad('Select a valid intake.')
     if (intake.status !== 'OPEN') throw bad('The selected intake is closed.', 'intake_closed', 409)
+    if (intake.closes_on && today() > intake.closes_on) throw bad(`The application window closed on ${intake.closes_on}.`, 'intake_closed', 409)
     const passport = normalisePassport(body.passportNo)
     if (!passport) throw bad('Enter the passport number.')
     if (!String(body.passportCountry || '').trim()) throw bad('Select the passport issuing country.')
@@ -1849,6 +1878,7 @@ export function createApi() {
     service: 'sycu-agency-api',
     time: now(),
     database: describe(),
+    emailProvider: process.env.SYCU_EMAIL_PROVIDER || 'log',
     majors: (await sql.get('SELECT COUNT(*) AS count FROM majors', [])).count,
     applications: (await sql.get('SELECT COUNT(*) AS count FROM applications', [])).count,
   }))

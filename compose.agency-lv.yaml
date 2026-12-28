@@ -1,0 +1,18 @@
+# Optional overlay: keep encrypted documents on the existing agency-lv storage.
+#
+# Usage:
+#   SYCU_STORAGE_ROOT=/path/to/agency-lv/documents \
+#   docker compose -f compose.yaml -f compose.agency-lv.yaml --env-file .env.production up -d
+#
+# The directory must exist on the host and be owned by uid 1000 (container user
+# "node"). Back up this directory with the database; the encryption key stays
+# separate in secrets/storage.key.
+
+services:
+  api:
+    volumes: !override
+      - ${SYCU_STORAGE_ROOT:?set SYCU_STORAGE_ROOT to the agency-lv documents directory}:/app/var/documents
+
+  worker:
+    volumes: !override
+      - ${SYCU_STORAGE_ROOT:?set SYCU_STORAGE_ROOT to the agency-lv documents directory}:/app/var/documents

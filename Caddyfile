@@ -7,6 +7,7 @@
 	encode zstd gzip
 
 	# API is same-origin, so the session cookie keeps its SameSite protection.
+	# Timeouts allow a 100 MB video upload on a slow link.
 	handle /api/* {
 		reverse_proxy api:5190 {
 			header_up X-Forwarded-Proto {scheme}
@@ -14,8 +15,8 @@
 			# Replaced by Caddy, not appended by the client.
 			header_up X-Forwarded-For {remote_host}
 			transport http {
-				read_timeout 120s
-				write_timeout 120s
+				read_timeout 620s
+				write_timeout 620s
 			}
 		}
 	}

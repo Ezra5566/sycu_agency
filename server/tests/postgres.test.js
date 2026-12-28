@@ -17,18 +17,24 @@ import { all, run, close } from '../sql.js'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(here, '..', '..')
 const BASE = process.env.SYCU_API || ''
-const enabled = Boolean(BASE) && Boolean(process.env.DATABASE_URL)
+const configured = Boolean(BASE) && Boolean(process.env.DATABASE_URL)
+const testDatabase = /[_-]test/i.test(process.env.DATABASE_URL || '')
+const enabled = configured && testDatabase
 const STAMP = Date.now().toString(36).toUpperCase()
 
 const accounts = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(ROOT, 'var', 'dev-accounts.json'), 'utf8')).accounts
+    const file = path.resolve(ROOT, process.env.SYCU_DEV_ACCOUNTS_FILE || path.join('var', 'test-accounts.json'))
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return data.accounts || data
   } catch {
     return null
   }
 })()
 
 const tokens = {}
+let majorId = null
+let intakeId = null
 
 async function call(method, pathname, { token, body } = {}) {
   const response = await fetch(BASE + pathname, {
@@ -54,7 +60,7 @@ async function createApplication(passportNo) {
   const response = await call('POST', '/api/applications', {
     token: tokens.agency,
     body: {
-      majorId: 'architecture', intakeId: 'INT-2027-09',
+      majorId, intakeId,
       student: {
         passportNo, passportCountry: 'Nepal', fullName: `Concurrent ${passportNo}`, passportExpiry: '2032-01-01',
         residenceCountry: 'Nepal', residenceSince: '2020-01-01',
@@ -83,14 +89,14 @@ async function quotaFor() {
      Nepal quota (or the default '*' quota when no Nepal quota exists). */
   const find = async () => {
     const capacity = await call('GET', '/api/capacity', { token: tokens.management })
-    return capacity.data.quotas.find((row) => row.intakeId === 'INT-2027-09' && row.country === 'Nepal')
-      || capacity.data.quotas.find((row) => row.intakeId === 'INT-2027-09' && row.country === '*')
+    return capacity.data.quotas.find((row) => row.intakeId === intakeId && row.country === 'Nepal')
+      || capacity.data.quotas.find((row) => row.intakeId === intakeId && row.country === '*')
   }
   const existing = await find()
   if (existing) return existing
   await call('POST', '/api/quotas', {
     token: tokens.management,
-    body: { intakeId: 'INT-2027-09', country: 'Nepal', capacity: 1, reason: `Concurrency test ${STAMP}` },
+    body: { intakeId, country: 'Nepal', capacity: 1, reason: `Concurrency test ${STAMP}` },
   })
   return find()
 }
@@ -110,9 +116,48 @@ async function ensureSeats(free) {
 }
 
 before(async () => {
+  if (configured && !testDatabase) {
+    throw new Error('Refusing to run PostgreSQL tests: DATABASE_URL must point to a database whose name contains _test or -test.')
+  }
   if (!enabled) return
+  assert.ok(accounts?.agency && accounts?.management, 'test accounts file is missing; run scripts/seed-test-instance.js first')
   tokens.management = await login(accounts.management)
   tokens.agency = await login(accounts.agency)
+  const meta = await call('GET', '/api/meta')
+  assert.equal(meta.status, 200, 'meta endpoint failed')
+  const openIntake = meta.data.intakes.find((row) => row.code === '2027-SPRING' && row.status === 'OPEN')
+    || meta.data.intakes.find((row) => row.status === 'OPEN')
+  assert.ok(openIntake, 'no open intake is available in the test database')
+  const major = meta.data.majors.find((row) => row.code === 'CHINESE-BA') || meta.data.majors[0]
+  assert.ok(major, 'no active major is available in the test database')
+  intakeId = openIntake.id
+  majorId = major.id
+})
+
+test('raw binary upload accepts a video larger than the 16 MiB JSON limit', { skip: !enabled }, async () => {
+  const app = await createApplication(`CV${STAMP}`)
+  const size = 18 * 1024 * 1024
+  const buffer = Buffer.alloc(size, 1)
+  buffer.writeUInt32BE(24, 0)
+  buffer.write('ftyp', 4, 'latin1')
+  buffer.write('isom', 8, 'latin1')
+  buffer.writeUInt32BE(512, 12)
+  buffer.write('isomiso2', 16, 'latin1')
+  const response = await fetch(`${BASE}/api/applications/${app.id}/documents/upload?requirement=09_SELF_INTRO_VIDEO&filename=intro.mp4&mime=video%2Fmp4`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokens.agency}`, 'content-type': 'application/octet-stream', 'x-sycu-csrf': 'agency' },
+    body: buffer,
+  })
+  const data = await response.json().catch(() => ({}))
+  assert.equal(response.status, 200, JSON.stringify(data))
+  assert.equal(data.document?.version, 1)
+  const download = await fetch(`${BASE}/api/documents/${data.document.id}/file`, {
+    headers: { authorization: `Bearer ${tokens.agency}` },
+  })
+  assert.equal(download.status, 200)
+  const bytes = Buffer.from(await download.arrayBuffer())
+  assert.equal(bytes.length, size)
+  assert.equal(bytes.subarray(4, 8).toString('latin1'), 'ftyp')
 })
 
 test('two staff cannot take the same last seat', { skip: !enabled }, async () => {

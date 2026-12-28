@@ -182,8 +182,10 @@ export default function ApplicationDetail({ id }) {
   const onDownload = async (path, filename) => { try { await download(path, filename) } catch (failure) { showToast(failure.message, 'bad') } }
 
   const uploadDoc = (item, file, { supersedes, issuedOn }) => run(async () => {
-    const dataBase64 = await readFileBase64(file)
-    await api.post(`/applications/${id}/documents`, { requirement: item.code, filename: file.name, mime: file.type, dataBase64, supersedes, issuedOn: issuedOn || undefined })
+    const query = new URLSearchParams({ requirement: item.code, filename: file.name, mime: file.type || '' })
+    if (supersedes) query.set('supersedes', supersedes)
+    if (issuedOn) query.set('issuedOn', issuedOn)
+    await api.uploadRaw(`/applications/${id}/documents/upload?${query.toString()}`, file)
   }, 'Document uploaded')
 
   const reviewDoc = (item, decision, extra) => run(async () => {
@@ -207,13 +209,6 @@ export default function ApplicationDetail({ id }) {
     await api.post(`/applications/${id}/notices`, body)
     setNoticeExpiry('')
   }, 'Notice issued and published to the agency')
-
-  const generateNotice = () => run(async () => {
-    const body = { type: noticeType, template: true }
-    if (noticeType === 'PRE_ADMISSION' && noticeExpiry) body.expiresOn = noticeExpiry
-    await api.post(`/applications/${id}/notices`, body)
-    setNoticeExpiry('')
-  }, 'Official template notice issued and published to the agency')
 
   const requestPayment = () => run(async () => {
     await api.post(`/applications/${id}/payment-requests`, { kind: payKind, amount: payAmount || undefined, dueOn: payDue || undefined })
@@ -404,7 +399,7 @@ export default function ApplicationDetail({ id }) {
           </Panel>
 
           {(app.progress?.length > 0) && staff && (noticeReady.PRE_ADMISSION || noticeReady.ADMISSION || noticeReady.JW202) && (
-            <Panel title={t('Issue an official document')} subtitle={t('Generate the official template with this student\'s details, or upload a signed PDF or image. Every issue creates a new version and notifies the agency.')}>
+            <Panel title={t('Issue an official document')} subtitle={t('Upload the official signed PDF or image. Every upload creates a new version and notifies the agency.')}>
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <Field label={t('Document')}>
                   <Select value={noticeType} onChange={(e) => setNoticeType(e.target.value)}>
@@ -422,8 +417,7 @@ export default function ApplicationDetail({ id }) {
                   </Field>
                 )}
                 {noticeType === 'PRE_ADMISSION' && <Field label={t('Expiry date (optional)')}><Input type="date" value={noticeExpiry} onChange={(e) => setNoticeExpiry(e.target.value)} /></Field>}
-                {noticeType !== 'JW202' && <Button onClick={generateNotice} disabled={busy}>{busy ? t('Loading…') : t('Generate from template')}</Button>}
-                <FileButton label={noticeType === 'JW202' ? t('Choose file and issue') : t('Upload signed file')} variant={noticeType === 'JW202' ? 'primary' : 'ghost'} accept=".pdf,.jpg,.jpeg,.png" disabled={busy} onFile={uploadNotice} />
+                <FileButton label={noticeType === 'JW202' ? t('Choose file and issue') : t('Upload signed file')} variant="primary" accept=".pdf,.jpg,.jpeg,.png" disabled={busy} onFile={uploadNotice} />
               </div>
               {noticeType === 'JW202' && app.jw202?.stages > 1 && <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>{t('Stage 2 needs the first 1.5-year payment confirmed. If Stage 1 is not issued yet, Stage 1 is uploaded first and the first payment request is created automatically.')}</p>}
             </Panel>

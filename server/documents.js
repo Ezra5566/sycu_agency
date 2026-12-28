@@ -3,7 +3,7 @@ import path from 'node:path'
 import net from 'node:net'
 import crypto from 'node:crypto'
 import { VAR_DIR, DOCUMENT_DIR } from './paths.js'
-import { now, uuid, setting, get, run } from './store.js'
+import { now, uuid, setting, get, run, tx } from './store.js'
 
 const STORAGE_DIR = DOCUMENT_DIR
 const KEY_FILE = path.join(VAR_DIR, 'storage.key')
@@ -197,16 +197,26 @@ export async function saveUpload({ applicationId, requirementCode, filename, mim
     throw Object.assign(new Error('The document to replace was not found on this application.'), { status: 404, code: 'not_found' })
   }
   if (previous && previous.status === 'SUPERSEDED') throw Object.assign(new Error('That version was already replaced.'), { status: 409, code: 'superseded' })
-  const version = previous ? previous.version + 1 : ((await get('SELECT MAX(version) AS version FROM documents WHERE application_id = ? AND requirement_code = ?', [applicationId, requirementCode]))?.version || 0) + 1
-  const storageKey = storeBuffer(buffer)
   const id = uuid()
+  let storageKey = null
+  try {
+    return await tx(async () => {
+      const version = previous ? previous.version + 1 : ((await get('SELECT MAX(version) AS version FROM documents WHERE application_id = ? AND requirement_code = ?', [applicationId, requirementCode]))?.version || 0) + 1
+      storageKey = storeBuffer(buffer)
+      await run(`INSERT INTO documents
+        (id, application_id, requirement_code, kind, filename, mime, size, sha256, storage_key, status, scan_status, version, uploaded_by, uploaded_at, supersedes, issued_on, validation)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, applicationId, requirementCode, kind, path.basename(String(filename || 'upload')).slice(0, 180), sniffed, buffer.length,
+        checksum(buffer), storageKey, status, scan.status, version, user.id, now(), supersedes, issuedOn || null, JSON.stringify(validation)])
 
-  await run(`INSERT INTO documents
-    (id, application_id, requirement_code, kind, filename, mime, size, sha256, storage_key, status, scan_status, version, uploaded_by, uploaded_at, supersedes, issued_on, validation)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  [id, applicationId, requirementCode, kind, path.basename(String(filename || 'upload')).slice(0, 180), sniffed, buffer.length,
-    checksum(buffer), storageKey, status, scan.status, version, user.id, now(), supersedes, issuedOn || null, JSON.stringify(validation)])
-
-  if (previous) await run("UPDATE documents SET status = 'SUPERSEDED', replacement_requested = 0 WHERE id = ?", [previous.id])
-  return { document: await get('SELECT * FROM documents WHERE id = ?', [id]), scan }
+      if (previous) {
+        const replaced = await run("UPDATE documents SET status = 'SUPERSEDED', replacement_requested = 0 WHERE id = ? AND status <> 'SUPERSEDED'", [previous.id])
+        if (replaced.changes !== 1) throw Object.assign(new Error('That version was already replaced.'), { status: 409, code: 'superseded' })
+      }
+      return { document: await get('SELECT * FROM documents WHERE id = ?', [id]), scan }
+    })
+  } catch (error) {
+    if (storageKey) removeStored(storageKey)
+    throw error
+  }
 }

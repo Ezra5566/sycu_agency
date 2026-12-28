@@ -25,6 +25,11 @@ const PORT = Number(process.env.PORT) || 5190
 const HOST = process.env.HOST || '127.0.0.1'
 const ROLE = process.env.SYCU_ROLE === 'worker' ? 'worker' : 'api'
 const MAX_BODY = Number(process.env.SYCU_MAX_BODY) || 16 * 1024 * 1024
+/* Raw binary document uploads use a separate, larger limit. The largest
+   requirement is the 100 MB self-introduction video. JSON uploads stay at
+   16 MiB for every other route. */
+const MAX_UPLOAD_BODY = Number(process.env.SYCU_MAX_UPLOAD_BODY) || 110 * 1024 * 1024
+const RAW_UPLOAD_PATH = /^\/api\/applications\/[\w-]+\/documents\/upload$/
 const INLINE_WORKER = process.env.SYCU_INLINE_WORKER === '1'
 
 const dispatch = createApi()
@@ -39,29 +44,52 @@ function log(level, message, fields = {}) {
 
 /* ---------------------------------- http ---------------------------------- */
 
-function readBody(req) {
+function readBody(req, { limit = MAX_BODY, raw = false } = {}) {
   return new Promise((resolve, reject) => {
+    const tooLarge = () => Object.assign(new Error('The upload is too large.'), { status: 413, code: 'payload_too_large' })
+    const declared = Number(req.headers['content-length'])
+    if (Number.isFinite(declared) && declared > limit) {
+      /* Reject before reading. Drain the request so the client can read the
+         413 response instead of seeing a reset connection. */
+      req.resume()
+      reject(tooLarge())
+      return
+    }
     let size = 0
+    let settled = false
     const chunks = []
-    req.on('data', (chunk) => {
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      fn(value)
+    }
+    const onData = (chunk) => {
+      if (settled) return
       size += chunk.length
-      if (size > MAX_BODY) {
-        reject(Object.assign(new Error('The upload is too large.'), { status: 413, code: 'payload_too_large' }))
-        req.destroy()
+      if (size > limit) {
+        /* Stop buffering, keep draining, and let the handler send 413. */
+        chunks.length = 0
+        req.removeListener('data', onData)
+        req.resume()
+        finish(reject, tooLarge())
         return
       }
       chunks.push(chunk)
-    })
+    }
+    req.on('data', onData)
     req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8')
-      if (!raw) return resolve({})
+      if (settled) return
+      const buffer = Buffer.concat(chunks)
+      if (raw) return finish(resolve, buffer)
+      const text = buffer.toString('utf8')
+      if (!text) return finish(resolve, {})
       try {
-        resolve(JSON.parse(raw))
+        finish(resolve, JSON.parse(text))
       } catch {
-        reject(Object.assign(new Error('The request body is not valid JSON.'), { status: 400, code: 'invalid_json' }))
+        finish(reject, Object.assign(new Error('The request body is not valid JSON.'), { status: 400, code: 'invalid_json' }))
       }
     })
-    req.on('error', reject)
+    req.on('error', (error) => finish(reject, error))
   })
 }
 
@@ -128,6 +156,7 @@ function serveStatic(req, res, pathname) {
 }
 
 const server = http.createServer(async (req, res) => {
+  /* Large uploads on a slow network need more than the 5 minute default. */
   const requestId = String(req.headers['x-request-id'] || crypto.randomUUID())
   res.setHeader('x-request-id', requestId)
   const secure = req.headers['x-forwarded-proto'] === 'https' || process.env.SYCU_SECURE === '1'
@@ -165,7 +194,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    if (!['GET', 'HEAD'].includes(req.method)) req.body = await readBody(req)
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      const rawUpload = req.method === 'POST' && RAW_UPLOAD_PATH.test(url.pathname)
+      req.body = await readBody(req, rawUpload ? { raw: true, limit: MAX_UPLOAD_BODY } : {})
+    }
     const handled = await dispatch(req, res, url, { requestId })
     if (!handled) json(res, 404, { error: { code: 'not_found', message: 'Unknown API route.' } })
   } catch (error) {
@@ -219,9 +251,11 @@ await (async () => {
   }
   if (INLINE_WORKER) startInlineWorker()
   if (ROLE === 'worker') {
-    startWorker({ log })
+    startWorker({ log, keepAlive: true })
     return
   }
+  server.requestTimeout = 15 * 60 * 1000
+  server.headersTimeout = 65 * 1000
   server.listen(PORT, HOST, () => {
     log('info', 'SYCU agency API listening', { host: HOST, port: PORT, database: describe() })
   })

@@ -20,6 +20,17 @@ export default function Login() {
 
   useEffect(() => {
     api.get('/meta').then((data) => setDemo(data.demoAccounts)).catch(() => {})
+    try {
+      const params = new URLSearchParams(window.location.search)
+      const token = params.get('resetToken')
+      if (token) {
+        setReset((current) => ({ ...current, token }))
+        setMode('forgot')
+        params.delete('resetToken')
+        const rest = params.toString()
+        window.history.replaceState({}, '', `${window.location.pathname}${rest ? `?${rest}` : ''}${window.location.hash}`)
+      }
+    } catch { /* URL unavailable */ }
   }, [])
 
   const update = (field) => (event) => setForm((current) => ({ ...current, [field]: event.target.value }))
@@ -153,7 +164,7 @@ export default function Login() {
             <Button type="submit" size="lg" disabled={busy || !form.email || !form.password}>
               {busy ? t('Loading…') : t('Sign in')}
             </Button>
-            <button type="button" className="linkbtn auth__link" onClick={() => { setMode('forgot'); setError(''); setMessage('') }}>
+            <button type="button" className="linkbtn auth__link" onClick={() => { setMode('forgot'); setError(''); setMessage(''); setReset({ email: '', token: '', password: '' }) }}>
               {t('Forgot password?')}
             </button>
 
@@ -202,22 +213,29 @@ export default function Login() {
             </div>
             {error && <div className="form-error" role="alert">{error}</div>}
             {message && <div className="form-note">{message}</div>}
-            <Field label={t('Email')} required>
-              <Input type="email" required value={reset.email} onChange={(event) => setReset((current) => ({ ...current, email: event.target.value }))} />
-            </Field>
+            {!reset.token && (
+              <Field label={t('Email')} required>
+                <Input type="email" required value={reset.email} onChange={(event) => setReset((current) => ({ ...current, email: event.target.value }))} />
+              </Field>
+            )}
             {reset.token && (
               <>
+                <Field label={t('Reset token from the email')} required>
+                  <Input value={reset.token} onChange={(event) => setReset((current) => ({ ...current, token: event.target.value }))} />
+                </Field>
                 <Field label={t('New password')} required>
                   <Input type="password" required value={reset.password} onChange={(event) => setReset((current) => ({ ...current, password: event.target.value }))} />
                 </Field>
-                <Field label={t('Reset link')} hint={t('This link is shown once in the demo environment.')}>
-                  <Input value={reset.token} readOnly />
-                </Field>
               </>
             )}
-            <Button type="submit" size="lg" disabled={busy || !reset.email}>
+            <Button type="submit" size="lg" disabled={busy || (!reset.token && !reset.email) || (reset.token && !reset.password)}>
               {busy ? t('Loading…') : reset.token ? t('Set a new password') : t('Send reset link')}
             </Button>
+            {reset.token && (
+              <button type="button" className="linkbtn auth__link" onClick={() => { setMode('forgot'); setError(''); setMessage(''); setReset({ email: '', token: '', password: '' }) }}>
+                {t('Request a new link')}
+              </button>
+            )}
             <button type="button" className="linkbtn auth__link" onClick={() => { setMode('login'); setError(''); setMessage('') }}>
               {t('Back')}
             </button>

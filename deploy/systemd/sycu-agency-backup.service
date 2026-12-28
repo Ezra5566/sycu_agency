@@ -1,0 +1,16 @@
+[Unit]
+Description=SYCU Agency Portal backup (database, documents and key)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Change WorkingDirectory to the deployment folder on the server.
+WorkingDirectory=/opt/sycu-agency
+# Optional file with SYCU_BACKUP_ROOT, SYCU_BACKUP_KEEP, SYCU_BACKUP_OFFSITE,
+# SYCU_STACK_NAME, POSTGRES_PASSWORD and SYCU_STORAGE_KEY_FILE.
+EnvironmentFile=-/opt/sycu-agency/.env.backup
+ExecStart=/opt/sycu-agency/scripts/run-backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

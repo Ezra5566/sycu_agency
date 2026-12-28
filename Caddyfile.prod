@@ -1,0 +1,40 @@
+# Production Caddy site: automatic HTTPS for SYCU_DOMAIN.
+# Ports 80 and 443 must be reachable from the public internet and point to this
+# host. The API stays on the private Docker network and is never published.
+{$SYCU_DOMAIN} {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy api:5190 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				read_timeout 620s
+				write_timeout 620s
+			}
+		}
+	}
+
+	handle /assets/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		header X-Content-Type-Options "nosniff"
+		root * /srv
+		file_server
+	}
+
+	handle {
+		header Cache-Control "no-cache"
+		header X-Content-Type-Options "nosniff"
+		header X-Frame-Options "DENY"
+		header Referrer-Policy "same-origin"
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

@@ -78,7 +78,10 @@ export const TRANSITIONS = {
 export const AGENCY_EDITABLE = new Set(['DRAFT', 'INFORMATION_REQUIRED'])
 export const AGENCY_DOCUMENT_STATUSES = ['DRAFT', 'SUBMITTED', 'UNDER_REVIEW', 'INFORMATION_REQUIRED', 'DOCUMENTS_REQUIRED', 'DOCUMENTS_UNDER_REVIEW']
 export const OPEN_STATUSES = STATUSES.filter((status) => !['REGISTERED', 'DECLINED', 'WITHDRAWN'].includes(status))
-const RESERVED_STATUSES = STATUSES.slice(STATUSES.indexOf('INITIAL_ACCEPTED'), STATUSES.indexOf('REGISTERED'))
+/* Statuses in which an application still holds an unconsumed reservation.
+   ADMISSION_APPROVED converts the reservation to consumed, so a later
+   withdrawal or decline must not release capacity again. */
+const SEAT_HOLDING_STATUSES = STATUSES.slice(STATUSES.indexOf('INITIAL_ACCEPTED'), STATUSES.indexOf('ADMISSION_APPROVED'))
 
 export function canTransition(from, to, role) {
   return Boolean(TRANSITIONS[from]?.[to]?.includes(role))
@@ -414,7 +417,7 @@ export async function submitApplication({ application, user, requestId = null })
   if (!intake) missing.push('Intake')
   if (intake && intake.status !== 'OPEN') missing.push('The selected intake is not open')
   if (intake && intake.closes_on && today() > intake.closes_on) missing.push(`The application window closed on ${intake.closes_on}`)
-  if (application.agency_id && agency?.status !== 'ACTIVE') missing.push('The agency contract is not active')
+  if (application.agency_id && (agency?.status !== 'ACTIVE' || (agency.contract_end && agency.contract_end < today()))) missing.push('The agency contract is not active')
   if (missing.length) {
     throw Object.assign(new Error(`Complete these items before submission: ${missing.join(', ')}.`), { status: 400, code: 'incomplete_application' })
   }
@@ -523,7 +526,7 @@ export async function transition({ application, to, user, note = '', reason = ''
   return tx(async () => {
     if (to === 'INITIAL_ACCEPTED') await reserveSlot(application)
     if (to === 'ADMISSION_APPROVED') await consumeSlot(application)
-    if (['DECLINED', 'WITHDRAWN'].includes(to) && RESERVED_STATUSES.includes(from)) await releaseSlot(application)
+    if (['DECLINED', 'WITHDRAWN'].includes(to) && SEAT_HOLDING_STATUSES.includes(from)) await releaseSlot(application)
 
     const stamps = []
     const values = []

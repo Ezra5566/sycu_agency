@@ -53,8 +53,11 @@ export async function runOutbox({ limit = 100 } = {}) {
 }
 
 async function deliver(row, logFile) {
-  if (process.env.SYCU_EMAIL_PROVIDER === 'webhook' && process.env.SYCU_EMAIL_WEBHOOK) {
-    const response = await fetch(process.env.SYCU_EMAIL_WEBHOOK, {
+  const provider = process.env.SYCU_EMAIL_PROVIDER || 'log'
+  if (provider === 'webhook') {
+    const url = process.env.SYCU_EMAIL_WEBHOOK
+    if (!url) throw new Error('SYCU_EMAIL_WEBHOOK is required for the webhook email provider')
+    const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ to: row.to_email, subject: row.subject, body: row.body }),
@@ -62,9 +65,25 @@ async function deliver(row, logFile) {
     if (!response.ok) throw new Error(`email provider returned ${response.status}`)
     return
   }
-  if (process.env.SYCU_EMAIL_PROVIDER === 'smtp-nodemailer' && process.env.SMTP_URL) {
-    throw new Error('smtp-nodemailer is configured but not installed; use the webhook provider or install nodemailer')
+  if (provider === 'smtp' || provider === 'smtp-nodemailer') {
+    const smtpUrl = process.env.SMTP_URL
+    if (!smtpUrl) throw new Error('SMTP_URL is required for the smtp email provider')
+    /* Loaded on demand so the log provider needs no mail library at runtime. */
+    const { default: nodemailer } = await import('nodemailer')
+    const transport = nodemailer.createTransport(smtpUrl)
+    try {
+      await transport.sendMail({
+        from: process.env.SYCU_EMAIL_FROM || 'Shenyang City University Admissions <international@sycu.edu.cn>',
+        to: row.to_email,
+        subject: row.subject,
+        text: row.body,
+      })
+    } finally {
+      if (typeof transport.close === 'function') transport.close()
+    }
+    return
   }
+  if (provider !== 'log') throw new Error(`Unknown email provider: ${provider}`)
   fs.appendFileSync(logFile, `${JSON.stringify({ at: now(), to: row.to_email, subject: row.subject, body: row.body })}\n`)
 }
 
@@ -137,6 +156,7 @@ export async function contractSweep() {
     [`${agency.name} contract ends ${agency.contract_end}.`, agency.id, now()])
   }
   await run('DELETE FROM sessions WHERE expires_at < ?', [new Date(Date.now() - 7 * 86400000).toISOString()])
+  await run('DELETE FROM password_resets WHERE expires_at < ?', [new Date(Date.now() - 7 * 86400000).toISOString()])
 }
 
 export async function runMaintenance() {
@@ -147,15 +167,44 @@ export async function runMaintenance() {
   })
 }
 
-/* --------------------------------- runner --------------------------------- */
+/* Rows that were claimed by a worker that stopped before the delivery or job
+   finished stay in SENDING/RUNNING. Put them back in the queue once they are
+   older than the stale window; a new worker then handles them again. */
+export async function reapStale({ outboxMs = Number(process.env.SYCU_OUTBOX_STALE_MS) || 10 * 60 * 1000 } = {}) {
+  const at = now()
+  /* PostgreSQL needs an explicit type inside a CASE expression that also has
+     NULL, otherwise the parameter is inferred as text. SQLite has no cast. */
+  const timestamp = driver === 'postgres' ? '?::timestamptz' : '?'
+  const outboxCutoff = new Date(Date.now() - outboxMs).toISOString()
+  const requeued = await run(`UPDATE outbox SET
+      status = CASE WHEN attempts >= ? THEN 'FAILED' ELSE 'QUEUED' END,
+      last_error = COALESCE(last_error, 'Worker stopped before delivery finished'),
+      next_attempt_at = CASE WHEN attempts >= ? THEN NULL ELSE ${timestamp} END,
+      locked_at = NULL, locked_by = NULL
+    WHERE status = 'SENDING' AND (locked_at IS NULL OR locked_at < ?)`,
+  [MAX_ATTEMPTS, MAX_ATTEMPTS, at, outboxCutoff])
+  const jobCutoff = new Date(Date.now() - outboxMs).toISOString()
+  const jobs = await run(`UPDATE jobs SET
+      status = CASE WHEN attempts >= ? THEN 'FAILED' ELSE 'QUEUED' END,
+      last_error = COALESCE(last_error, 'Worker stopped before job finished'),
+      run_at = CASE WHEN attempts >= ? THEN run_at ELSE ${timestamp} END,
+      locked_at = NULL, locked_by = NULL, updated_at = ?
+    WHERE status = 'RUNNING' AND (locked_at IS NULL OR locked_at < ?)`,
+  [MAX_ATTEMPTS, MAX_ATTEMPTS, at, at, jobCutoff])
+  return { outbox: requeued.changes, jobs: jobs.changes }
+}
 
-export function startWorker({ log = console.log } = {}) {
+/* --------------------------------- runner --------------------------------- */
+export function startWorker({ log = console.log, keepAlive = false } = {}) {
   let running = false
+  let lastMaintenance = 0
+  const maintenanceMs = Number(process.env.SYCU_MAINTENANCE_INTERVAL_MS) || 60 * 60 * 1000
 
   const tick = async () => {
     if (running) return
     running = true
     try {
+      await reapStale()
       const sent = await runOutbox()
       if (sent) log('info', 'Outbox delivered', { messages: sent })
       for (;;) {
@@ -170,6 +219,15 @@ export function startWorker({ log = console.log } = {}) {
           log('error', 'Maintenance job failed', { job: job.id, error: error.message })
         }
       }
+      if (Date.now() - lastMaintenance >= maintenanceMs) {
+        lastMaintenance = Date.now()
+        try {
+          await runMaintenance()
+          log('info', 'Maintenance sweep finished')
+        } catch (error) {
+          log('error', 'Maintenance sweep failed', { error: error.message })
+        }
+      }
     } catch (error) {
       log('error', 'Worker pass failed', { error: error.message })
     } finally {
@@ -180,6 +238,13 @@ export function startWorker({ log = console.log } = {}) {
   log('info', 'Worker started', { worker: WORKER_ID })
   void tick()
   const timer = setInterval(tick, Number(process.env.SYCU_WORKER_INTERVAL_MS) || 5000)
-  timer.unref?.()
+  /* A dedicated worker process must stay open. The in-process API timer and
+     test timers do not hold the event loop open. */
+  if (keepAlive) {
+    process.on('SIGTERM', () => clearInterval(timer))
+    process.on('SIGINT', () => clearInterval(timer))
+  } else {
+    timer.unref?.()
+  }
   return { stop: () => clearInterval(timer), tick }
 }

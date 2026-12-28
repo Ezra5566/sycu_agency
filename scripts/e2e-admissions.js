@@ -161,7 +161,8 @@ async function createStudent(agencyToken, { majorId, intakeId, passportNo, natio
 }
 
 /* --------------------------------- main ----------------------------------- */
-const accounts = JSON.parse(fs.readFileSync(path.join(root, 'var/dev-accounts.json'), 'utf8')).accounts
+const accountsFile = path.resolve(root, process.env.SYCU_DEV_ACCOUNTS_FILE || path.join('var', 'dev-accounts.json'))
+const accounts = JSON.parse(fs.readFileSync(accountsFile, 'utf8')).accounts
 const adminToken = await login(accounts.admin.email, accounts.admin.password)
 const managementToken = await login(accounts.management.email, accounts.management.password)
 check('login admin and management', Boolean(adminToken && managementToken))

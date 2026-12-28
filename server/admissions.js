@@ -5,7 +5,6 @@
 import { now, uuid, setting, setSetting, recordAudit, notify } from './store.js'
 import * as sql from './sql.js'
 import { readStored, storeBuffer, checksum, sniffMime } from './documents.js'
-import { buildPreAdmissionNotice, buildAdmissionNotice } from './pdf.js'
 import {
   STATUS_LABELS, parseJson, transition, requiredDocuments, documentProgress, eligibility, jw202Rules,
   jw202StagesRequired, registrationChecklist, today, notifyStudent, studentApplicationOwnedBy,
@@ -101,10 +100,14 @@ async function insertNotice({ user, row, type, stage, buffer, filename, issueDat
   return { id: noticeId, version }
 }
 
-/* Issue one official notice. For the pre-admission and admission notice the
-   staff can upload a signed file or let the server generate the document from
-   the official template. JW202 uses type VISA_SUPPORT with a stage. */
-export async function issueNotice({ user, row, type, stage = null, dataBase64, filename, issueDate, expiresOn, checkStatus = true }) {
+/* Issue one official notice. Automatic generation from a template is disabled
+   until the approved official templates are installed and verified. Staff
+   upload the signed PDF or image. JW202 uses type VISA_SUPPORT with a stage. */
+export async function issueNotice(args) {
+  return sql.tx(() => issueNoticeCore(args))
+}
+
+async function issueNoticeCore({ user, row, type, stage = null, dataBase64, filename, issueDate, expiresOn, checkStatus = true }) {
   if (!isStaff(user)) throw forbidden()
   type = String(type || '').toUpperCase()
   const rules = await jw202Rules()
@@ -122,33 +125,18 @@ export async function issueNotice({ user, row, type, stage = null, dataBase64, f
     if (!['application/pdf', 'image/jpeg', 'image/png'].includes(mime)) throw bad('Notices must be PDF, JPEG or PNG files.', 'unsupported_file', 415)
     if (buffer.length > 20 * 1024 * 1024) throw bad('Notice files must be 20 MB or smaller.', 'file_too_large', 413)
   } else if (templateType) {
-    const intake = await sql.get('SELECT * FROM intakes WHERE id = ?', [row.intake_id])
-    const fees = await setting('fees', {})
-    const account = await setting('paymentAccount', {})
-    const institution = await setting('institution', {})
-    buffer = type === 'PRE_ADMISSION'
-      ? buildPreAdmissionNotice({ application: row, student, major, intake, fees, account, institution, issueDate: issue, expiresOn, validityDays: Number(rules.preAdmissionValidityDays) || 15 })
-      : buildAdmissionNotice({ application: row, student, major, intake, fees, account, institution, issueDate: issue })
-    mime = 'application/pdf'
+    throw bad('Automatic notice generation is disabled until the approved official templates are installed and verified. Upload the official signed notice file (PDF or image).', 'official_template_required', 409)
   } else {
     throw bad('Upload the official notice file (PDF or image).', 'file_required')
   }
   const defaultName = templateType ? `${type.toLowerCase().replace('_', '-')}-${row.ref}.pdf` : `notice-${type.toLowerCase()}.pdf`
   const name = String(filename || defaultName).replace(/[^\w.-]/g, '_').slice(0, 160)
-  const snapshot = { ref: row.ref, student: student?.full_name, major: major?.name_en, intake: row.intake_label, issuedOn: issue, template: templateType && !dataBase64 ? 'OFFICIAL' : 'UPLOADED' }
+  const snapshot = { ref: row.ref, student: student?.full_name, major: major?.name_en, intake: row.intake_label, issuedOn: issue, template: 'UPLOADED' }
 
   if (type === 'PRE_ADMISSION') {
     if (checkStatus && row.status !== 'INITIAL_ACCEPTED') throw bad(`A pre-admission notice can be issued after initial acceptance, not from ${STATUS_LABELS[row.status]}.`, 'invalid_transition', 409)
     if (expiresOn && !/^\d{4}-\d{2}-\d{2}$/.test(expiresOn)) throw bad('The expiry date is not valid.')
     const expiry = expiresOn || new Date(new Date(issue + 'T00:00:00Z').getTime() + (Number(rules.preAdmissionValidityDays) || 15) * 86400000).toISOString().slice(0, 10)
-    if (!dataBase64) {
-      const intake = await sql.get('SELECT * FROM intakes WHERE id = ?', [row.intake_id])
-      buffer = buildPreAdmissionNotice({
-        application: row, student, major, intake,
-        fees: await setting('fees', {}), account: await setting('paymentAccount', {}), institution: await setting('institution', {}),
-        issueDate: issue, expiresOn: expiry, validityDays: Number(rules.preAdmissionValidityDays) || 15,
-      })
-    }
     const notice = await insertNotice({ user, row, type: 'PRE_ADMISSION', stage: 'MAIN', buffer, filename: name, issueDate: issue, expiresOn: expiry, snapshot })
     await sql.run('UPDATE applications SET pre_admission_notice_id = ?, updated_at = ? WHERE id = ?', [notice.id, now(), row.id])
     await audit(user, { action: 'Pre-admission notice issued', entityType: 'application', entityId: row.id, agencyId: row.agency_id, summary: `${row.ref} · version ${notice.version} · valid to ${expiry}` })
@@ -161,14 +149,6 @@ export async function issueNotice({ user, row, type, stage = null, dataBase64, f
 
   if (type === 'ADMISSION') {
     if (checkStatus && row.status !== 'ADMISSION_APPROVED') throw bad(`An admission notice can be issued after formal admission, not from ${STATUS_LABELS[row.status]}.`, 'invalid_transition', 409)
-    if (!dataBase64) {
-      const intake = await sql.get('SELECT * FROM intakes WHERE id = ?', [row.intake_id])
-      buffer = buildAdmissionNotice({
-        application: row, student, major, intake,
-        fees: await setting('fees', {}), account: await setting('paymentAccount', {}), institution: await setting('institution', {}),
-        issueDate: issue,
-      })
-    }
     const notice = await insertNotice({ user, row, type: 'ADMISSION', stage: 'MAIN', buffer, filename: name, issueDate: issue, expiresOn: null, snapshot })
     await sql.run('UPDATE applications SET admission_notice_id = ?, updated_at = ? WHERE id = ?', [notice.id, now(), row.id])
     await audit(user, { action: 'Admission notice issued', entityType: 'application', entityId: row.id, agencyId: row.agency_id, summary: `${row.ref} · version ${notice.version}` })
@@ -268,24 +248,26 @@ export async function createPaymentRequest({ user, row, kind, amount, dueOn, pur
 
 export async function recordPaymentRequestRoute({ user, row, body }) {
   if (!isStaff(user)) throw forbidden()
-  if (row.status !== 'PRE_ADMISSION_ISSUED' && body.kind !== 'TUITION_STAGE1' && body.kind !== 'TUITION_FINAL' && body.kind !== 'OTHER') {
-    throw bad(`An application fee can be requested after the pre-admission notice, not from ${STATUS_LABELS[row.status]}.`, 'invalid_transition', 409)
-  }
-  const existing = await sql.get("SELECT id FROM payment_requests WHERE application_id = ? AND kind = ? AND status <> 'CANCELLED'", [row.id, String(body.kind || 'APPLICATION_FEE').toUpperCase()])
-  if (existing && body.kind !== 'OTHER') throw bad('That payment request already exists for this student.', 'duplicate_payment', 409)
-  const request = await createPaymentRequest({ user, row, kind: body.kind, amount: body.amount, dueOn: body.dueOn, purpose: body.purpose })
-  if (row.status === 'PRE_ADMISSION_ISSUED') {
-    await transition({ application: row, to: 'PAYMENT_REQUIRED', user, note: `Payment requested: ${request.purpose}`, system: true })
-  } else {
-    await notifyStudent(row, {
-      type: 'PAYMENT_REQUESTED', title: 'Payment requested',
-      body: `${row.ref} · ${request.amount} ${request.currency} · due ${request.dueOn}`,
-    })
-  }
-  if (row.agency_id) {
-    await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'PAYMENT_REQUESTED', title: 'Payment requested', body: `${row.ref} · ${request.amount} ${request.currency} · due ${request.dueOn}`, entityType: 'application', entityId: row.id })
-  }
-  return { payment: request }
+  return sql.tx(async () => {
+    if (row.status !== 'PRE_ADMISSION_ISSUED' && body.kind !== 'TUITION_STAGE1' && body.kind !== 'TUITION_FINAL' && body.kind !== 'OTHER') {
+      throw bad(`An application fee can be requested after the pre-admission notice, not from ${STATUS_LABELS[row.status]}.`, 'invalid_transition', 409)
+    }
+    const existing = await sql.get("SELECT id FROM payment_requests WHERE application_id = ? AND kind = ? AND status <> 'CANCELLED'", [row.id, String(body.kind || 'APPLICATION_FEE').toUpperCase()])
+    if (existing && body.kind !== 'OTHER') throw bad('That payment request already exists for this student.', 'duplicate_payment', 409)
+    const request = await createPaymentRequest({ user, row, kind: body.kind, amount: body.amount, dueOn: body.dueOn, purpose: body.purpose })
+    if (row.status === 'PRE_ADMISSION_ISSUED') {
+      await transition({ application: row, to: 'PAYMENT_REQUIRED', user, note: `Payment requested: ${request.purpose}`, system: true })
+    } else {
+      await notifyStudent(row, {
+        type: 'PAYMENT_REQUESTED', title: 'Payment requested',
+        body: `${row.ref} · ${request.amount} ${request.currency} · due ${request.dueOn}`,
+      })
+    }
+    if (row.agency_id) {
+      await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'PAYMENT_REQUESTED', title: 'Payment requested', body: `${row.ref} · ${request.amount} ${request.currency} · due ${request.dueOn}`, entityType: 'application', entityId: row.id })
+    }
+    return { payment: request }
+  })
 }
 
 export function admissionRoutes(route) {
@@ -385,12 +367,12 @@ export function admissionRoutes(route) {
     if (query.status && query.status !== 'ALL') { where.push('p.status = ?'); params.push(query.status) }
     const rows = await sql.all(`SELECT p.*, a.ref, a.status AS app_status, a.agency_id, s.full_name, m.name_en AS major_name, ag.name AS agency_name
       FROM payment_requests p JOIN applications a ON a.id = p.application_id JOIN students s ON s.id = a.student_id
-      JOIN majors m ON m.id = a.major_id JOIN agencies ag ON ag.id = a.agency_id
+      JOIN majors m ON m.id = a.major_id LEFT JOIN agencies ag ON ag.id = a.agency_id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY p.requested_at DESC LIMIT 200`, [...params])
     return {
       payments: await Promise.all(rows.map(async (row) => ({
         ...(await paymentWithProofs(row)), ref: row.ref, appStatus: row.app_status, studentName: row.full_name,
-        major: row.major_name, agencyName: row.agency_name, agencyId: row.agency_id,
+        major: row.major_name, agencyName: row.agency_name || null, agencyId: row.agency_id || null,
       }))),
     }
   })
@@ -402,31 +384,34 @@ export function admissionRoutes(route) {
 
   route('POST', /^\/payments\/([\w-]+)\/proof$/, async ({ user, params, body }) => {
     if (!['AGENCY', 'STUDENT'].includes(user.role)) throw forbidden('Applicants submit payment proof.')
-    const request = await sql.get('SELECT * FROM payment_requests WHERE id = ?', [params[0]])
-    if (!request) throw notFound('Payment request not found.')
-    const row = await appFor(user, request.application_id)
-    if (!['REQUESTED', 'REJECTED'].includes(request.status)) throw bad('This payment request is not open for a new proof.', 'invalid_payment_state', 409)
-    if (!body.dataBase64) throw bad('Choose the payment screenshot or receipt.')
-    const buffer = Buffer.from(String(body.dataBase64), 'base64')
-    const mime = sniffMime(buffer)
-    if (!['application/pdf', 'image/jpeg', 'image/png'].includes(mime)) throw bad('Payment proof must be a PDF, JPEG or PNG file.', 'unsupported_file', 415)
-    if (buffer.length > 10 * 1024 * 1024) throw bad('Payment proof must be 10 MB or smaller.', 'file_too_large', 413)
-    if (!String(body.reference || '').trim()) throw bad('Enter the payment reference.')
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(body.paidOn || ''))) throw bad('Enter the payment date.')
-    const submissionId = uuid()
-    await sql.run(`INSERT INTO payment_submissions (id, payment_request_id, application_id, filename, mime, size, sha256, storage_key, reference, paid_on, amount, note, submitted_by, submitted_at, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED')`,
-    [submissionId, request.id, row.id, String(body.filename || 'payment-proof').replace(/[^\w.-]/g, '_').slice(0, 160), mime, buffer.length, checksum(buffer), storeBuffer(buffer),
-      String(body.reference).trim(), body.paidOn, Number.isFinite(Number(body.amount)) && body.amount !== '' && body.amount !== null ? Math.round(Number(body.amount)) : null, String(body.note || '').trim() || null, user.id, now()])
-    await sql.run("UPDATE payment_requests SET status = 'PROOF_SUBMITTED', reference = ?, updated_at = ? WHERE id = ?", [String(body.reference).trim(), now(), request.id])
-    await sql.run(`INSERT INTO application_events (application_id, at, actor_id, actor_name, actor_role, action, from_status, to_status, note)
-      VALUES (?, ?, ?, ?, ?, 'Payment proof submitted', ?, ?, ?)`, [row.id, now(), user.id, user.name, user.role, row.status, row.status, `${request.kind}: ${body.reference}`])
-    await audit(user, { action: 'Payment proof submitted', entityType: 'payment', entityId: request.id, agencyId: row.agency_id, summary: `${row.ref} · ${request.kind} · ref ${body.reference}` })
-    await notify({ audience: 'STAFF', type: 'PAYMENT_PROOF', title: 'Payment proof submitted', body: `${row.ref} · ${row.full_name} · ${request.amount} ${request.currency}`, entityType: 'application', entityId: row.id, agencyId: row.agency_id })
-    if (row.status === 'PAYMENT_REQUIRED' && request.kind === 'APPLICATION_FEE') {
-      await transition({ application: row, to: 'PAYMENT_SUBMITTED', user, note: `Payment proof submitted: ${body.reference}`, system: true })
-    }
-    return { payment: await paymentWithProofs(await sql.get('SELECT * FROM payment_requests WHERE id = ?', [request.id])) }
+    return sql.tx(async () => {
+      const request = await sql.get(`SELECT * FROM payment_requests WHERE id = ?${sql.forUpdate()}`, [params[0]])
+      if (!request) throw notFound('Payment request not found.')
+      const row = await appFor(user, request.application_id)
+      if (!['REQUESTED', 'REJECTED'].includes(request.status)) throw bad('This payment request is not open for a new proof.', 'invalid_payment_state', 409)
+      if (!body.dataBase64) throw bad('Choose the payment screenshot or receipt.')
+      const buffer = Buffer.from(String(body.dataBase64), 'base64')
+      const mime = sniffMime(buffer)
+      if (!['application/pdf', 'image/jpeg', 'image/png'].includes(mime)) throw bad('Payment proof must be a PDF, JPEG or PNG file.', 'unsupported_file', 415)
+      if (buffer.length > 10 * 1024 * 1024) throw bad('Payment proof must be 10 MB or smaller.', 'file_too_large', 413)
+      if (!String(body.reference || '').trim()) throw bad('Enter the payment reference.')
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(body.paidOn || ''))) throw bad('Enter the payment date.')
+      const changed = await sql.run("UPDATE payment_requests SET status = 'PROOF_SUBMITTED', reference = ?, updated_at = ? WHERE id = ? AND status IN ('REQUESTED', 'REJECTED')", [String(body.reference).trim(), now(), request.id])
+      if (changed.changes !== 1) throw bad('This payment request is not open for a new proof.', 'invalid_payment_state', 409)
+      const submissionId = uuid()
+      await sql.run(`INSERT INTO payment_submissions (id, payment_request_id, application_id, filename, mime, size, sha256, storage_key, reference, paid_on, amount, note, submitted_by, submitted_at, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED')`,
+      [submissionId, request.id, row.id, String(body.filename || 'payment-proof').replace(/[^\w.-]/g, '_').slice(0, 160), mime, buffer.length, checksum(buffer), storeBuffer(buffer),
+        String(body.reference).trim(), body.paidOn, Number.isFinite(Number(body.amount)) && body.amount !== '' && body.amount !== null ? Math.round(Number(body.amount)) : null, String(body.note || '').trim() || null, user.id, now()])
+      await sql.run(`INSERT INTO application_events (application_id, at, actor_id, actor_name, actor_role, action, from_status, to_status, note)
+        VALUES (?, ?, ?, ?, ?, 'Payment proof submitted', ?, ?, ?)`, [row.id, now(), user.id, user.name, user.role, row.status, row.status, `${request.kind}: ${body.reference}`])
+      await audit(user, { action: 'Payment proof submitted', entityType: 'payment', entityId: request.id, agencyId: row.agency_id, summary: `${row.ref} · ${request.kind} · ref ${body.reference}` })
+      await notify({ audience: 'STAFF', type: 'PAYMENT_PROOF', title: 'Payment proof submitted', body: `${row.ref} · ${row.full_name} · ${request.amount} ${request.currency}`, entityType: 'application', entityId: row.id, agencyId: row.agency_id })
+      if (row.status === 'PAYMENT_REQUIRED' && request.kind === 'APPLICATION_FEE') {
+        await transition({ application: row, to: 'PAYMENT_SUBMITTED', user, note: `Payment proof submitted: ${body.reference}`, system: true })
+      }
+      return { payment: await paymentWithProofs(await sql.get('SELECT * FROM payment_requests WHERE id = ?', [request.id])) }
+    })
   })
 
   route('GET', /^\/payments\/([\w-]+)\/proof\/file$/, async ({ user, params, query }) => {
@@ -445,51 +430,63 @@ export function admissionRoutes(route) {
 
   route('POST', /^\/payments\/([\w-]+)\/confirm$/, async ({ user, params, body }) => {
     if (!isStaff(user)) throw forbidden('Only Admin or Management can confirm a payment.')
-    const request = await sql.get('SELECT * FROM payment_requests WHERE id = ?', [params[0]])
-    if (!request) throw notFound('Payment request not found.')
-    const row = await appFor(user, request.application_id)
-    if (request.status !== 'PROOF_SUBMITTED') throw bad('There is no submitted payment proof to confirm.', 'invalid_payment_state', 409)
-    const submission = await sql.get('SELECT * FROM payment_submissions WHERE payment_request_id = ? ORDER BY submitted_at DESC LIMIT 1', [request.id])
-    await sql.run("UPDATE payment_submissions SET status = 'CONFIRMED', reviewed_by = ?, reviewed_at = ?, review_reason = ? WHERE id = ?", [user.id, now(), body.note || null, submission.id])
-    await sql.run("UPDATE payment_requests SET status = 'CONFIRMED', confirmed_by = ?, confirmed_at = ?, reject_reason = NULL, updated_at = ? WHERE id = ? AND status = 'PROOF_SUBMITTED'", [user.id, now(), now(), request.id])
-    await sql.run(`INSERT INTO application_events (application_id, at, actor_id, actor_name, actor_role, action, from_status, to_status, note)
-      VALUES (?, ?, ?, ?, ?, 'Payment confirmed', ?, ?, ?)`, [row.id, now(), user.id, user.name, user.role, row.status, row.status, `${request.kind}: ${request.amount} ${request.currency}`])
-    await audit(user, { action: 'Payment confirmed', entityType: 'payment', entityId: request.id, agencyId: row.agency_id, summary: `${row.ref} · ${request.kind} · ${request.amount} ${request.currency}`, reason: body.note || null })
-    await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'PAYMENT_CONFIRMED', title: 'Payment confirmed', body: `${row.ref} · ${request.kind} · ${request.amount} ${request.currency}`, entityType: 'application', entityId: row.id })
-    if (row.status === 'PAYMENT_SUBMITTED' && request.kind === 'APPLICATION_FEE') {
-      await transition({ application: row, to: 'PAYMENT_CONFIRMED', user, note: 'Application fee payment confirmed', system: true })
-    } else {
-      await notifyStudent(row, {
-        type: 'PAYMENT_CONFIRMED', title: 'Payment confirmed',
-        body: `${row.ref} · ${request.kind} · ${request.amount} ${request.currency}`,
-      })
-    }
-    return { payment: await paymentWithProofs(await sql.get('SELECT * FROM payment_requests WHERE id = ?', [request.id])) }
+    return sql.tx(async () => {
+      const request = await sql.get(`SELECT * FROM payment_requests WHERE id = ?${sql.forUpdate()}`, [params[0]])
+      if (!request) throw notFound('Payment request not found.')
+      const row = await appFor(user, request.application_id)
+      if (request.status !== 'PROOF_SUBMITTED') throw bad('There is no submitted payment proof to confirm.', 'invalid_payment_state', 409)
+      const submission = await sql.get('SELECT * FROM payment_submissions WHERE payment_request_id = ? ORDER BY submitted_at DESC LIMIT 1', [request.id])
+      if (!submission) throw bad('There is no submitted payment proof to confirm.', 'invalid_payment_state', 409)
+      const changed = await sql.run("UPDATE payment_requests SET status = 'CONFIRMED', confirmed_by = ?, confirmed_at = ?, reject_reason = NULL, updated_at = ? WHERE id = ? AND status = 'PROOF_SUBMITTED'", [user.id, now(), now(), request.id])
+      if (changed.changes !== 1) throw bad('There is no submitted payment proof to confirm.', 'invalid_payment_state', 409)
+      await sql.run("UPDATE payment_submissions SET status = 'CONFIRMED', reviewed_by = ?, reviewed_at = ?, review_reason = ? WHERE id = ?", [user.id, now(), body.note || null, submission.id])
+      await sql.run(`INSERT INTO application_events (application_id, at, actor_id, actor_name, actor_role, action, from_status, to_status, note)
+        VALUES (?, ?, ?, ?, ?, 'Payment confirmed', ?, ?, ?)`, [row.id, now(), user.id, user.name, user.role, row.status, row.status, `${request.kind}: ${request.amount} ${request.currency}`])
+      await audit(user, { action: 'Payment confirmed', entityType: 'payment', entityId: request.id, agencyId: row.agency_id, summary: `${row.ref} · ${request.kind} · ${request.amount} ${request.currency}`, reason: body.note || null })
+      if (row.agency_id) {
+        await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'PAYMENT_CONFIRMED', title: 'Payment confirmed', body: `${row.ref} · ${request.kind} · ${request.amount} ${request.currency}`, entityType: 'application', entityId: row.id })
+      }
+      if (row.status === 'PAYMENT_SUBMITTED' && request.kind === 'APPLICATION_FEE') {
+        await transition({ application: row, to: 'PAYMENT_CONFIRMED', user, note: 'Application fee payment confirmed', system: true })
+      } else {
+        await notifyStudent(row, {
+          type: 'PAYMENT_CONFIRMED', title: 'Payment confirmed',
+          body: `${row.ref} · ${request.kind} · ${request.amount} ${request.currency}`,
+        })
+      }
+      return { payment: await paymentWithProofs(await sql.get('SELECT * FROM payment_requests WHERE id = ?', [request.id])) }
+    })
   })
 
   route('POST', /^\/payments\/([\w-]+)\/reject$/, async ({ user, params, body }) => {
     if (!isStaff(user)) throw forbidden('Only Admin or Management can reject a payment.')
     const reason = String(body.reason || '').trim()
     if (!reason) throw bad('Add a reason for the rejection. The agency will see it.', 'reason_required')
-    const request = await sql.get('SELECT * FROM payment_requests WHERE id = ?', [params[0]])
-    if (!request) throw notFound('Payment request not found.')
-    const row = await appFor(user, request.application_id)
-    if (request.status !== 'PROOF_SUBMITTED') throw bad('There is no submitted payment proof to reject.', 'invalid_payment_state', 409)
-    const submission = await sql.get('SELECT * FROM payment_submissions WHERE payment_request_id = ? ORDER BY submitted_at DESC LIMIT 1', [request.id])
-    await sql.run("UPDATE payment_submissions SET status = 'REJECTED', reviewed_by = ?, reviewed_at = ?, review_reason = ? WHERE id = ?", [user.id, now(), reason, submission.id])
-    await sql.run("UPDATE payment_requests SET status = 'REJECTED', reject_reason = ?, updated_at = ? WHERE id = ? AND status = 'PROOF_SUBMITTED'", [reason, now(), request.id])
-    await sql.run(`INSERT INTO application_events (application_id, at, actor_id, actor_name, actor_role, action, from_status, to_status, note)
-      VALUES (?, ?, ?, ?, ?, 'Payment rejected', ?, ?, ?)`, [row.id, now(), user.id, user.name, user.role, row.status, row.status, `${request.kind}: ${reason}`])
-    await audit(user, { action: 'Payment rejected', entityType: 'payment', entityId: request.id, agencyId: row.agency_id, summary: `${row.ref} · ${request.kind}`, reason })
-    await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'PAYMENT_REJECTED', title: 'Payment rejected', body: `${row.ref} · ${reason}`, entityType: 'application', entityId: row.id })
-    if (row.status === 'PAYMENT_SUBMITTED') {
-      await transition({ application: row, to: 'PAYMENT_REQUIRED', user, note: `Payment rejected: ${reason}`, system: true })
-    }
-    await notifyStudent(row, {
-      type: 'PAYMENT_REJECTED', title: 'Payment rejected',
-      body: `${row.ref} · ${reason}`,
+    return sql.tx(async () => {
+      const request = await sql.get(`SELECT * FROM payment_requests WHERE id = ?${sql.forUpdate()}`, [params[0]])
+      if (!request) throw notFound('Payment request not found.')
+      const row = await appFor(user, request.application_id)
+      if (request.status !== 'PROOF_SUBMITTED') throw bad('There is no submitted payment proof to reject.', 'invalid_payment_state', 409)
+      const submission = await sql.get('SELECT * FROM payment_submissions WHERE payment_request_id = ? ORDER BY submitted_at DESC LIMIT 1', [request.id])
+      if (!submission) throw bad('There is no submitted payment proof to reject.', 'invalid_payment_state', 409)
+      const changed = await sql.run("UPDATE payment_requests SET status = 'REJECTED', reject_reason = ?, updated_at = ? WHERE id = ? AND status = 'PROOF_SUBMITTED'", [reason, now(), request.id])
+      if (changed.changes !== 1) throw bad('There is no submitted payment proof to reject.', 'invalid_payment_state', 409)
+      await sql.run("UPDATE payment_submissions SET status = 'REJECTED', reviewed_by = ?, reviewed_at = ?, review_reason = ? WHERE id = ?", [user.id, now(), reason, submission.id])
+      await sql.run(`INSERT INTO application_events (application_id, at, actor_id, actor_name, actor_role, action, from_status, to_status, note)
+        VALUES (?, ?, ?, ?, ?, 'Payment rejected', ?, ?, ?)`, [row.id, now(), user.id, user.name, user.role, row.status, row.status, `${request.kind}: ${reason}`])
+      await audit(user, { action: 'Payment rejected', entityType: 'payment', entityId: request.id, agencyId: row.agency_id, summary: `${row.ref} · ${request.kind}`, reason })
+      if (row.agency_id) {
+        await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'PAYMENT_REJECTED', title: 'Payment rejected', body: `${row.ref} · ${reason}`, entityType: 'application', entityId: row.id })
+      }
+      if (row.status === 'PAYMENT_SUBMITTED') {
+        await transition({ application: row, to: 'PAYMENT_REQUIRED', user, note: `Payment rejected: ${reason}`, system: true })
+      }
+      await notifyStudent(row, {
+        type: 'PAYMENT_REJECTED', title: 'Payment rejected',
+        body: `${row.ref} · ${reason}`,
+      })
+      return { payment: await paymentWithProofs(await sql.get('SELECT * FROM payment_requests WHERE id = ?', [request.id])) }
     })
-    return { payment: await paymentWithProofs(await sql.get('SELECT * FROM payment_requests WHERE id = ?', [request.id])) }
   })
 
   /* --------------------------- staff workflow steps ----------------------- */
@@ -507,21 +504,26 @@ export function admissionRoutes(route) {
 
   route('POST', /^\/applications\/([\w-]+)\/provincial-review$/, async ({ user, params, body }) => {
     if (!isStaff(user)) throw forbidden()
-    const row = await appFor(user, params[0])
-    const decision = String(body.decision || '').toUpperCase()
-    if (!['APPROVED', 'REJECTED'].includes(decision)) throw bad('Choose approved or rejected.')
-    if (row.status !== 'PROVINCIAL_REVIEW') throw bad(`Provincial review is recorded after the admission notice, not from ${STATUS_LABELS[row.status]}.`, 'invalid_transition', 409)
-    const note = String(body.note || '').trim()
-    if (decision === 'REJECTED' && !note) throw bad('Add the reason the provincial review rejected the application.', 'reason_required')
-    if (decision === 'APPROVED') {
-      await sql.run("UPDATE applications SET provincial_status = 'APPROVED', provincial_at = ?, updated_at = ? WHERE id = ?", [now(), now(), row.id])
-      await audit(user, { action: 'Provincial review approved', entityType: 'application', entityId: row.id, agencyId: row.agency_id, summary: row.ref, reason: note || null })
-      await transition({ application: await appRow(row.id), to: 'JW202_PROCESSING', user, note: 'Provincial review approved. JW202 processing started.', system: true })
-    } else {
-      await sql.run("UPDATE applications SET provincial_status = 'REJECTED', provincial_at = ?, updated_at = ? WHERE id = ?", [now(), now(), row.id])
-      await transition({ application: row, to: 'DECLINED', user, note: `Provincial review rejected: ${note}`, system: true })
-    }
-    return { provincialStatus: decision }
+    return sql.tx(async () => {
+      const row = await appFor(user, params[0])
+      await sql.get(`SELECT id FROM applications WHERE id = ?${sql.forUpdate()}`, [row.id])
+      const decision = String(body.decision || '').toUpperCase()
+      if (!['APPROVED', 'REJECTED'].includes(decision)) throw bad('Choose approved or rejected.')
+      if (row.status !== 'PROVINCIAL_REVIEW') throw bad(`Provincial review is recorded after the admission notice, not from ${STATUS_LABELS[row.status]}.`, 'invalid_transition', 409)
+      const note = String(body.note || '').trim()
+      if (decision === 'REJECTED' && !note) throw bad('Add the reason the provincial review rejected the application.', 'reason_required')
+      if (decision === 'APPROVED') {
+        const applied = await sql.run("UPDATE applications SET provincial_status = 'APPROVED', provincial_at = ?, updated_at = ? WHERE id = ? AND status = 'PROVINCIAL_REVIEW'", [now(), now(), row.id])
+        if (applied.changes !== 1) throw bad('This application is no longer waiting for provincial review.', 'invalid_transition', 409)
+        await audit(user, { action: 'Provincial review approved', entityType: 'application', entityId: row.id, agencyId: row.agency_id, summary: row.ref, reason: note || null })
+        await transition({ application: await appRow(row.id), to: 'JW202_PROCESSING', user, note: 'Provincial review approved. JW202 processing started.', system: true })
+      } else {
+        const applied = await sql.run("UPDATE applications SET provincial_status = 'REJECTED', provincial_at = ?, updated_at = ? WHERE id = ? AND status = 'PROVINCIAL_REVIEW'", [now(), now(), row.id])
+        if (applied.changes !== 1) throw bad('This application is no longer waiting for provincial review.', 'invalid_transition', 409)
+        await transition({ application: row, to: 'DECLINED', user, note: `Provincial review rejected: ${note}`, system: true })
+      }
+      return { provincialStatus: decision }
+    })
   })
 
   route('POST', /^\/applications\/([\w-]+)\/arrival-deadline$/, async ({ user, params, body }) => {
@@ -541,53 +543,63 @@ export function admissionRoutes(route) {
 
   route('POST', /^\/applications\/([\w-]+)\/arrival$/, async ({ user, params, body }) => {
     if (!isStaff(user)) throw forbidden('Only Admin or Management can confirm arrival.')
-    const row = await appFor(user, params[0])
-    if (row.status === 'REGISTERED' || row.status === 'DECLINED' || row.status === 'WITHDRAWN') throw bad('This application is closed.', 'invalid_transition', 409)
-    if (!['JW202_ISSUED', 'AWAITING_ARRIVAL'].includes(row.status)) throw bad('Arrival can be confirmed after the JW202 is issued.', 'invalid_transition', 409)
-    const arrivedOn = /^\d{4}-\d{2}-\d{2}$/.test(String(body.arrivedOn || '')) ? body.arrivedOn : today()
-    if (arrivedOn > today()) throw bad('The arrival date cannot be in the future.')
-    if (row.status === 'JW202_ISSUED') {
-      await transition({ application: row, to: 'AWAITING_ARRIVAL', user, note: 'Student is expected to arrive', system: true })
-    }
-    await sql.run('UPDATE applications SET arrived_at = ?, arrival_confirmed_by = ?, arrival_note = ?, updated_at = ? WHERE id = ?', [arrivedOn, user.id, String(body.note || '').trim() || null, now(), row.id])
-    await transition({ application: await appRow(row.id), to: 'ARRIVED', user, note: `Arrival confirmed on ${arrivedOn}`, system: true })
-    await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'ARRIVED', title: 'Student arrival confirmed', body: `${row.ref} · ${arrivedOn}`, entityType: 'application', entityId: row.id })
-    return { arrivedAt: arrivedOn }
+    return sql.tx(async () => {
+      const row = await appFor(user, params[0])
+      await sql.get(`SELECT id FROM applications WHERE id = ?${sql.forUpdate()}`, [row.id])
+      if (row.status === 'REGISTERED' || row.status === 'DECLINED' || row.status === 'WITHDRAWN') throw bad('This application is closed.', 'invalid_transition', 409)
+      if (!['JW202_ISSUED', 'AWAITING_ARRIVAL'].includes(row.status)) throw bad('Arrival can be confirmed after the JW202 is issued.', 'invalid_transition', 409)
+      const arrivedOn = /^\d{4}-\d{2}-\d{2}$/.test(String(body.arrivedOn || '')) ? body.arrivedOn : today()
+      if (arrivedOn > today()) throw bad('The arrival date cannot be in the future.')
+      if (row.status === 'JW202_ISSUED') {
+        await transition({ application: row, to: 'AWAITING_ARRIVAL', user, note: 'Student is expected to arrive', system: true })
+      }
+      await sql.run('UPDATE applications SET arrived_at = ?, arrival_confirmed_by = ?, arrival_note = ?, updated_at = ? WHERE id = ?', [arrivedOn, user.id, String(body.note || '').trim() || null, now(), row.id])
+      await transition({ application: await appRow(row.id), to: 'ARRIVED', user, note: `Arrival confirmed on ${arrivedOn}`, system: true })
+      if (row.agency_id) {
+        await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'ARRIVED', title: 'Student arrival confirmed', body: `${row.ref} · ${arrivedOn}`, entityType: 'application', entityId: row.id })
+      }
+      return { arrivedAt: arrivedOn }
+    })
   })
 
   route('POST', /^\/applications\/([\w-]+)\/registration$/, async ({ user, params, body }) => {
     if (!isStaff(user)) throw forbidden()
-    const row = await appFor(user, params[0])
-    const action = String(body.action || '').toUpperCase()
-    if (action === 'START') {
-      if (row.status !== 'ARRIVED') throw bad('Registration starts after confirmed arrival.', 'invalid_transition', 409)
-      await sql.run('UPDATE applications SET registration_checklist = COALESCE(registration_checklist, ?), registration_note = ?, updated_at = ? WHERE id = ?', [JSON.stringify({}), String(body.note || '').trim() || null, now(), row.id])
-      await transition({ application: await appRow(row.id), to: 'REGISTRATION_PENDING', user, note: 'Registration checklist opened', system: true })
-      return { registrationStatus: 'REGISTRATION_PENDING' }
-    }
-    if (action === 'CHECKLIST') {
-      if (!['ARRIVED', 'REGISTRATION_PENDING'].includes(row.status)) throw bad('The registration checklist is available after arrival.', 'invalid_transition', 409)
-      const allowed = await registrationChecklist()
-      const current = parseJson(body.checklist, {})
-      const next = {}
-      for (const item of allowed) next[item.key] = Boolean(current[item.key])
-      await sql.run('UPDATE applications SET registration_checklist = ?, registration_note = ?, updated_at = ? WHERE id = ?', [JSON.stringify(next), String(body.note || '').trim() || null, now(), row.id])
-      await audit(user, { action: 'Registration checklist updated', entityType: 'application', entityId: row.id, agencyId: row.agency_id, summary: `${row.ref}: ${Object.entries(next).filter(([, value]) => value).map(([key]) => key).join(', ') || 'nothing checked'}` })
-      return { checklist: next }
-    }
-    if (action === 'COMPLETE') {
-      if (row.status === 'REGISTERED') throw bad('The student is already registered.', 'invalid_transition', 409)
-      if (!['ARRIVED', 'REGISTRATION_PENDING'].includes(row.status)) throw bad('Registration is completed after arrival.', 'invalid_transition', 409)
-      if (row.status === 'ARRIVED') {
-        await sql.run('UPDATE applications SET registration_checklist = COALESCE(registration_checklist, ?), updated_at = ? WHERE id = ?', [JSON.stringify({}), now(), row.id])
+    return sql.tx(async () => {
+      const row = await appFor(user, params[0])
+      await sql.get(`SELECT id FROM applications WHERE id = ?${sql.forUpdate()}`, [row.id])
+      const action = String(body.action || '').toUpperCase()
+      if (action === 'START') {
+        if (row.status !== 'ARRIVED') throw bad('Registration starts after confirmed arrival.', 'invalid_transition', 409)
+        await sql.run('UPDATE applications SET registration_checklist = COALESCE(registration_checklist, ?), registration_note = ?, updated_at = ? WHERE id = ?', [JSON.stringify({}), String(body.note || '').trim() || null, now(), row.id])
         await transition({ application: await appRow(row.id), to: 'REGISTRATION_PENDING', user, note: 'Registration checklist opened', system: true })
+        return { registrationStatus: 'REGISTRATION_PENDING' }
       }
-      await sql.run('UPDATE applications SET registered_at = ?, registration_completed_by = ?, registration_note = COALESCE(?, registration_note), updated_at = ? WHERE id = ?', [now(), user.id, String(body.note || '').trim() || null, now(), row.id])
-      await transition({ application: await appRow(row.id), to: 'REGISTERED', user, note: 'Registration completed', system: true })
-      await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'REGISTERED', title: 'Student registered', body: `${row.ref}`, entityType: 'application', entityId: row.id })
-      return { registrationStatus: 'REGISTERED' }
-    }
-    throw bad('Choose START, CHECKLIST or COMPLETE.')
+      if (action === 'CHECKLIST') {
+        if (!['ARRIVED', 'REGISTRATION_PENDING'].includes(row.status)) throw bad('The registration checklist is available after arrival.', 'invalid_transition', 409)
+        const allowed = await registrationChecklist()
+        const current = parseJson(body.checklist, {})
+        const next = {}
+        for (const item of allowed) next[item.key] = Boolean(current[item.key])
+        await sql.run('UPDATE applications SET registration_checklist = ?, registration_note = ?, updated_at = ? WHERE id = ?', [JSON.stringify(next), String(body.note || '').trim() || null, now(), row.id])
+        await audit(user, { action: 'Registration checklist updated', entityType: 'application', entityId: row.id, agencyId: row.agency_id, summary: `${row.ref}: ${Object.entries(next).filter(([, value]) => value).map(([key]) => key).join(', ') || 'nothing checked'}` })
+        return { checklist: next }
+      }
+      if (action === 'COMPLETE') {
+        if (row.status === 'REGISTERED') throw bad('The student is already registered.', 'invalid_transition', 409)
+        if (!['ARRIVED', 'REGISTRATION_PENDING'].includes(row.status)) throw bad('Registration is completed after arrival.', 'invalid_transition', 409)
+        if (row.status === 'ARRIVED') {
+          await sql.run('UPDATE applications SET registration_checklist = COALESCE(registration_checklist, ?), updated_at = ? WHERE id = ?', [JSON.stringify({}), now(), row.id])
+          await transition({ application: await appRow(row.id), to: 'REGISTRATION_PENDING', user, note: 'Registration checklist opened', system: true })
+        }
+        await sql.run('UPDATE applications SET registered_at = ?, registration_completed_by = ?, registration_note = COALESCE(?, registration_note), updated_at = ? WHERE id = ?', [now(), user.id, String(body.note || '').trim() || null, now(), row.id])
+        await transition({ application: await appRow(row.id), to: 'REGISTERED', user, note: 'Registration completed', system: true })
+        if (row.agency_id) {
+          await notify({ audience: 'AGENCY', agencyId: row.agency_id, type: 'REGISTERED', title: 'Student registered', body: `${row.ref}`, entityType: 'application', entityId: row.id })
+        }
+        return { registrationStatus: 'REGISTERED' }
+      }
+      throw bad('Choose START, CHECKLIST or COMPLETE.')
+    })
   })
 
   /* ---------------------------- bulk pre-admission ------------------------ */

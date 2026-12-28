@@ -10,7 +10,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { get, run, now, close } from '../server/store.js'
-import { VAR_DIR } from '../server/paths.js'
+import { ROOT } from '../server/paths.js'
 import { hashPassword } from '../server/passwords.js'
 
 if (process.env.SYCU_DEMO === '0') {
@@ -51,7 +51,8 @@ for (const account of accounts) {
   }
 }
 
-const file = path.join(VAR_DIR, 'dev-accounts.json')
+const file = path.resolve(ROOT, process.env.SYCU_DEV_ACCOUNTS_FILE || path.join('var', 'dev-accounts.json'))
+fs.mkdirSync(path.dirname(file), { recursive: true })
 fs.writeFileSync(file, JSON.stringify(result, null, 2), { mode: 0o600 })
 
 console.log(`Development accounts written to ${file}\n`)
