@@ -1,0 +1,47 @@
+{
+  "name": "sycu-agency-admissions",
+  "private": true,
+  "version": "2.1.0",
+  "type": "module",
+  "description": "SYCU Agency Admissions System for approved international recruitment agencies",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "dev": "vite",
+    "server": "node server/index.js",
+    "start": "node server/index.js",
+    "start:worker": "node server/worker.js",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test server/tests/workflow.test.js",
+    "test:pg": "node --test server/tests/postgres.test.js",
+    "dev:accounts": "node scripts/dev-accounts.js",
+    "verify:access": "node scripts/verify-access.js",
+    "verify:e2e": "node scripts/e2e-dev.js",
+    "load:test": "node scripts/load-test.js",
+    "snapshot": "node scripts/snapshot.js",
+    "migrate": "node scripts/migrate.js",
+    "migrate:data": "node scripts/migrate-sqlite-to-pg.js",
+    "backup": "node scripts/backup.js",
+    "restore:check": "node scripts/restore-check.js",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "docker:ps": "docker compose ps",
+    "docker:logs": "docker compose logs -f --tail=100",
+    "seed:brochure": "node scripts/seed-brochure.js",
+    "verify:admissions": "node scripts/e2e-admissions.js",
+    "verify:ui": "node scripts/ui-e2e.mjs",
+    "verify:ui:stability": "node scripts/ui-stability.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.16.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "playwright-core": "^1.66.1",
+    "vite": "^6.0.7"
+  }
+}

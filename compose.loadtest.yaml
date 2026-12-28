@@ -1,0 +1,14 @@
+# Load-test overlay. It publishes the API on loopback and turns off the per-IP
+# rate limit, because every synthetic user arrives from one address.
+# Use it only for a measured run, then remove it:
+#   docker compose -f compose.yaml -f compose.loadtest.yaml up -d api
+#   docker compose -f compose.yaml -f compose.loadtest.yaml up -d --force-recreate api   (to reset)
+name: sycu-agency
+
+services:
+  api:
+    ports:
+      - "127.0.0.1:5290:5190"
+    environment:
+      SYCU_LOAD_TEST: "1"
+      SYCU_TRUST_PROXY: "0"

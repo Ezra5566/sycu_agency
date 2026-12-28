@@ -1,0 +1,46 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	encode zstd gzip
+
+	# API is same-origin, so the session cookie keeps its SameSite protection.
+	handle /api/* {
+		reverse_proxy api:5190 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			# Replaced by Caddy, not appended by the client.
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				read_timeout 120s
+				write_timeout 120s
+			}
+		}
+	}
+
+	# Hashed bundles never change, so they can be cached for a year.
+	handle /assets/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		header X-Content-Type-Options "nosniff"
+		root * /srv
+		file_server
+	}
+
+	handle {
+		header Cache-Control "no-cache"
+		header X-Content-Type-Options "nosniff"
+		header X-Frame-Options "DENY"
+		header Referrer-Policy "same-origin"
+		root * /srv
+		# SPA fallback: every client route returns index.html.
+		try_files {path} /index.html
+		file_server
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
